@@ -1,14 +1,53 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ProjectHubView } from "./components/ProjectHubView";
-import { TopBar } from "./components/TopBar";
+import { EditorHeader } from "./components/EditorHeader";
+import { MenuItem } from "./components/Menu";
 import { Dialog } from "./components/Dialog";
 import { Button } from "./components/Button";
 import { WorkflowEditorView } from "./components/WorkflowEditorView";
+import type { ConnectionDraft } from "./components/ConnectionForm";
+import { AiChangeDialog } from "./components/AiChangeDialog";
+import { FileLinkDialog, fileNameOf, type FileState, type LinkResult } from "./components/FileLinkDialog";
+import { ProblemList } from "./components/ProblemList";
+import { SettingsDialog } from "./components/SettingsDialog";
+import { ChangesPanel, CheckPanel } from "./components/SidePanel";
 import { api } from "./lib/tauri";
-import { evaluateExpression } from "./lib/expressions";
-import { runWorkflowTestScenario, type ScenarioRunResult } from "./lib/scenarioRunner";
-import { buildDefaultVariableContext, getParameterMappingsForTarget, listVisibleVariableNames } from "./lib/variables";
-import { buildVariableValidationFindings } from "./lib/variableValidation";
+import {
+  CANVAS_PADDING,
+  NODE_HEIGHT,
+  NODE_WIDTH,
+  besideStep,
+  estimateNodeHeight,
+  layoutFlow,
+  routeEdges,
+  type EdgeRequest,
+  type Rect,
+} from "./lib/flowLayout";
+import { edgeLabelWidth, readBranchLabel } from "./lib/connections";
+import {
+  AI_INSTRUCTIONS,
+  EXAMPLE_FUNCTION_MAP,
+  buildChangeRequest,
+  parseFunctionMap,
+  type FunctionMap,
+  type FunctionMapResult,
+} from "./lib/functionMap";
+import {
+  canonicalMap,
+  isUntouched,
+  mergeMaps,
+  prepareNewMap,
+  prepareUpdate,
+  stepKeys,
+  syncStep,
+  toFunctionMap,
+  writeFunctionMap,
+  type AppMap,
+  type MapChange,
+} from "./lib/mapChanges";
+import { checkMap, openedMapOf, sameName, type Finding } from "./lib/mapChecks";
+import { applySettings, readSettings } from "./lib/applySettings";
+import { mapSizes, type Settings } from "./lib/settings";
 import type {
   AppStateSnapshot,
   CommentStatus,
@@ -23,17 +62,6 @@ import type {
   FlowContainer,
   MergeLogicType,
   MergeNode,
-  ParameterMapping,
-  SimulationDecisionPolicy,
-  SimulationEvent,
-  SubflowCall,
-  TestScenarioAssertion,
-  ValidationSeverity,
-  VariableScope,
-  VariableType,
-  WorkflowContract,
-  WorkflowVariable,
-  WorkflowValidationFinding,
 } from "./types";
 
 const DEFAULT_SNAPSHOT: AppStateSnapshot = {
@@ -45,30 +73,31 @@ const DEFAULT_SNAPSHOT: AppStateSnapshot = {
   containerTemplates: [],
   mergeNodes: [],
   comments: [],
-  workflowContracts: [],
-  subflowCalls: [],
-  workflowVariables: [],
-  parameterMappings: [],
-  testScenarios: [],
+  workflowFiles: [],
 };
 
-const CONTAINER_TYPES: ContainerType[] = [
-  "step", "decision", "group", "input", "output", "external",
-  "split", "combine", "if_else", "multi_split", "end",
-];
 const FLOW_CONTROL_TYPES: ContainerType[] = ["split", "combine", "if_else", "multi_split", "end"];
-const STEP_CONTAINER_TYPES: ContainerType[] = ["step", "decision", "group", "input", "output", "external"];
+const STEP_CONTAINER_TYPES: ContainerType[] = ["step", "decision", "group", "input", "output", "external", "ai"];
 const CONTAINER_COLORS: ContainerColor[] = ["blue", "green", "yellow", "purple", "red", "orange", "gray"];
 const CONTROL_FLOW_TYPES: ControlFlowType[] = ["THEN", "AND", "OR", "XOR", "LOOP", "ERROR"];
 const MERGE_LOGIC_TYPES: MergeLogicType[] = ["AND", "OR", "XOR"];
 const COLOR_MEANINGS: Record<ContainerColor, string> = {
-  blue: "Normal process step",
-  green: "START or input entry",
-  yellow: "Decision / condition",
-  purple: "AI-related step",
-  red: "Error handling path",
-  orange: "External system / API",
-  gray: "Optional helper logic",
+  blue: "Blue: normal step",
+  green: "Green: start or input",
+  yellow: "Yellow: decision",
+  purple: "Purple: AI step",
+  red: "Red: error handling",
+  orange: "Orange: external system",
+  gray: "Gray: optional helper",
+};
+
+const CONNECTION_TYPE_LABELS: Record<ControlFlowType, string> = {
+  THEN: "Next step: always goes on",
+  XOR: "Choice: only one path is taken",
+  OR: "Options: one or more paths",
+  AND: "Parallel: all paths run",
+  LOOP: "Loop: goes back to a step",
+  ERROR: "Error: when the step fails",
 };
 
 const FLOW_NODE_LABELS: Record<ContainerType, string> = {
@@ -77,13 +106,41 @@ const FLOW_NODE_LABELS: Record<ContainerType, string> = {
   group: "Group",
   input: "Input",
   output: "Output",
-  external: "External",
+  external: "External system",
   split: "Split",
   combine: "Combine",
-  if_else: "If / Else",
-  multi_split: "Multi Split",
+  if_else: "If / else",
+  multi_split: "Split many ways",
   end: "End",
+  ai: "AI step",
 };
+
+const COLOR_BY_TYPE: Record<ContainerType, ContainerColor> = {
+  step: "blue",
+  decision: "yellow",
+  group: "gray",
+  input: "green",
+  output: "purple",
+  external: "orange",
+  split: "yellow",
+  combine: "purple",
+  if_else: "yellow",
+  multi_split: "orange",
+  end: "red",
+  ai: "purple",
+};
+
+/** Details only an AI step has. */
+const AI_DETAILS = ["model", "prompt", "input", "output"];
+/** Details of a step that the form can change. */
+const STEP_DETAILS = ["source", "opensMap", ...AI_DETAILS];
+
+/** Short names for lists of changes, such as "Choice" for XOR. */
+const typeName = (value: string) =>
+  FLOW_NODE_LABELS[value as ContainerType] ?? CONNECTION_TYPE_LABELS[value as ControlFlowType]?.split(":")[0] ?? value;
+
+/** Connections out of a decision are choices unless said otherwise. */
+const usualConnectionType = (from: FlowContainer | undefined): ControlFlowType => (from?.containerType === "decision" ? "XOR" : "THEN");
 
 type StarterTemplateId = "blank" | "approval" | "intake";
 
@@ -108,7 +165,7 @@ const STARTER_TEMPLATES: StarterTemplate[] = [
   {
     id: "blank",
     name: "Blank project",
-    description: "Start with an empty project and create the first workflow yourself.",
+    description: "Start with an empty project and create the first map yourself.",
     containers: [],
     connections: [],
   },
@@ -124,12 +181,15 @@ const STARTER_TEMPLATES: StarterTemplate[] = [
       { title: "Approved?", description: "Choose approval or revision.", containerType: "decision", color: "yellow" },
       { title: "Publish Approval", description: "Notify stakeholders of approval.", containerType: "output", color: "purple" },
       { title: "Request Changes", description: "Send the requester revision notes.", containerType: "step", color: "orange" },
+      { title: "END", description: "", containerType: "end", color: "gray" },
     ],
     connections: [
       { fromIndex: 0, toIndex: 1, controlFlowType: "THEN" },
       { fromIndex: 1, toIndex: 2, controlFlowType: "THEN" },
       { fromIndex: 2, toIndex: 3, controlFlowType: "XOR", label: "approved" },
-      { fromIndex: 2, toIndex: 4, controlFlowType: "XOR", label: "needs_changes" },
+      { fromIndex: 2, toIndex: 4, controlFlowType: "XOR", label: "needs changes" },
+      { fromIndex: 3, toIndex: 5, controlFlowType: "THEN" },
+      { fromIndex: 4, toIndex: 1, controlFlowType: "LOOP", label: "sent again" },
     ],
   },
   {
@@ -142,8 +202,9 @@ const STARTER_TEMPLATES: StarterTemplate[] = [
       { title: "Capture Details", description: "Collect customer request data.", containerType: "input", color: "green" },
       { title: "Classify Request", description: "Determine urgency and request type.", containerType: "decision", color: "yellow" },
       { title: "Handle Standard Case", description: "Resolve through normal support flow.", containerType: "step", color: "blue" },
-      { title: "Escalate", description: "Send urgent cases to a specialist.", containerType: "external", color: "red" },
+      { title: "Escalate", description: "Send urgent cases to a specialist.", containerType: "step", color: "red" },
       { title: "Send Outcome", description: "Confirm next steps to the customer.", containerType: "output", color: "purple" },
+      { title: "END", description: "", containerType: "end", color: "gray" },
     ],
     connections: [
       { fromIndex: 0, toIndex: 1, controlFlowType: "THEN" },
@@ -151,6 +212,7 @@ const STARTER_TEMPLATES: StarterTemplate[] = [
       { fromIndex: 1, toIndex: 3, controlFlowType: "XOR", label: "urgent" },
       { fromIndex: 2, toIndex: 4, controlFlowType: "THEN" },
       { fromIndex: 3, toIndex: 4, controlFlowType: "THEN" },
+      { fromIndex: 4, toIndex: 5, controlFlowType: "THEN" },
     ],
   },
 ];
@@ -163,12 +225,11 @@ function resolveOutputPortFromLabel(label: string | null | undefined, fromContai
   if (fromContainerType !== "if_else") {
     return "default";
   }
-  const normalized = (label ?? "").trim().toUpperCase();
-  if (normalized === "ELSE" || normalized === "FALSE" || normalized === "F") {
-    return "false";
-  }
-  return "true";
+  return readBranchLabel(label).path === "else" ? "false" : "true";
 }
+
+/** While a step is dragged, it snaps to the height where one of its lines becomes straight (in pixels on screen). */
+const SNAP_DISTANCE = 8;
 
 function outputAnchorY(
   nodeRect: DOMRect,
@@ -188,9 +249,6 @@ function outputAnchorY(
   return (nodeRect.top + nodeRect.height / 2 - stageTop) / zoomScale;
 }
 
-type PanelSection = "container" | "danger";
-type MobileEditorPanel = "left" | "canvas" | "right";
-
 interface PositionedNode {
   container: FlowContainer;
   x: number;
@@ -198,20 +256,28 @@ interface PositionedNode {
   seeded: boolean;
 }
 
-const NODE_WIDTH = 260;
-const NODE_HEIGHT = 132;
-const CANVAS_COL_GAP = 150;
-const CANVAS_ROW_GAP = 48;
-const CANVAS_PADDING = 56;
+const toLayoutEdge = (link: FlowConnection) => ({
+  from: link.fromContainerId,
+  to: link.toContainerId,
+  type: link.controlFlowType,
+  labelWidth: edgeLabelWidth(link),
+});
 
 interface CanvasEdge {
   id: string;
+  from: string;
+  to: string;
   x1: number;
   y1: number;
   x2: number;
   y2: number;
-  controlFlowType: string;
+  labelWidth?: number;
+  controlFlowType: ControlFlowType;
   label: string | null;
+  path: string;
+  labelX: number;
+  labelY: number;
+  labelMaxWidth: number;
 }
 
 interface CanvasMergeJunction {
@@ -265,11 +331,6 @@ interface CommandPaletteItem {
   run: () => void;
 }
 
-interface OnboardingStep {
-  label: string;
-  done: boolean;
-}
-
 interface ContextMenuState {
   kind: "container" | "connection";
   targetId: string;
@@ -294,16 +355,12 @@ interface ProjectModalState {
 }
 
 interface WorkflowCreateModalState {
+  /** Set when renaming a map instead of creating one. */
+  id?: string;
   name: string;
   description: string;
-}
-
-interface PanelCreateModalState {
-  title: string;
-  description: string;
-  containerType: ContainerType;
-  color: ContainerColor;
-  parentContainerId: string | null;
+  /** Created for a step that opens it, so there is a way back to that step's map. */
+  fromStep?: boolean;
 }
 
 interface MergeNodeModalState {
@@ -324,415 +381,7 @@ interface CommentModalState {
   parentCommentId: string | null;
 }
 
-interface SubflowCallModalState {
-  id: string | null;
-  sourceContainerId: string;
-  targetWorkflowId: string;
-  providedInputsText: string;
-  expectedOutputsText: string;
-  label: string;
-}
-
-interface SimulationCallFrame {
-  callerContainerId: string;
-  expectedOutputs: string[];
-}
-
-interface VariableModalState {
-  id: string | null;
-  scope: VariableScope;
-  name: string;
-  variableType: VariableType;
-  defaultValue: string;
-  containerId: string;
-  subflowCallId: string;
-}
-
-interface ParameterMappingModalState {
-  id: string | null;
-  targetType: "container" | "subflow_call";
-  targetId: string;
-  mapKey: string;
-  mapValue: string;
-}
-
-interface TestScenarioModalState {
-  id: string | null;
-  name: string;
-  description: string;
-  inputPayloadText: string;
-  decisionPolicy: SimulationDecisionPolicy;
-  maxSteps: number;
-  assertionsText: string;
-}
-
-const buildWorkflowValidationFindings = (
-  workflowId: string,
-  projectId: string,
-  workflows: { id: string; name: string; projectId: string }[],
-  containers: FlowContainer[],
-  connections: FlowConnection[],
-  mergeNodes: MergeNode[],
-  workflowContracts: WorkflowContract[],
-  subflowCalls: SubflowCall[],
-  workflowVariables: WorkflowVariable[],
-  parameterMappings: ParameterMapping[],
-): WorkflowValidationFinding[] => {
-  if (!workflowId) {
-    return [];
-  }
-  const findings: WorkflowValidationFinding[] = [];
-  const containerById = new Map(containers.map((container) => [container.id, container]));
-  const workflowById = new Map(workflows.map((workflow) => [workflow.id, workflow]));
-  const contractByWorkflowId = new Map(workflowContracts.map((contract) => [contract.workflowId, contract]));
-  const incomingMap = new Map<string, FlowConnection[]>();
-  const outgoingMap = new Map<string, FlowConnection[]>();
-  const startContainer = containers.find(
-    (container) =>
-      (container.metadata?.system as string | undefined) === "start" || container.title.toUpperCase() === "START",
-  );
-
-  const pushFinding = (
-    code: string,
-    severity: ValidationSeverity,
-    message: string,
-    targetType: WorkflowValidationFinding["targetType"],
-    targetId?: string,
-  ) => {
-    findings.push({
-      id: `${workflowId}:${code}:${targetType}:${targetId ?? "workflow"}`,
-      code,
-      severity,
-      message,
-      targetType,
-      targetId,
-    });
-  };
-
-  for (const connection of connections) {
-    const fromExists = containerById.has(connection.fromContainerId);
-    const toExists = containerById.has(connection.toContainerId);
-    if (!fromExists || !toExists) {
-      pushFinding(
-        "BROKEN_REFERENCE",
-        "error",
-        "Connection references a container that no longer exists.",
-        "connection",
-        connection.id,
-      );
-      continue;
-    }
-    const outgoing = outgoingMap.get(connection.fromContainerId) ?? [];
-    outgoing.push(connection);
-    outgoingMap.set(connection.fromContainerId, outgoing);
-    const incoming = incomingMap.get(connection.toContainerId) ?? [];
-    incoming.push(connection);
-    incomingMap.set(connection.toContainerId, incoming);
-
-    if (connection.controlFlowType === "ERROR" && !(connection.label ?? "").trim()) {
-      pushFinding("ERROR_FLOW_WITHOUT_LABEL", "warning", "ERROR flow should include a descriptive label.", "connection", connection.id);
-    }
-    if (connection.controlFlowType === "LOOP" && startContainer && connection.fromContainerId === startContainer.id) {
-      pushFinding("LOOP_FROM_START", "error", "START container cannot originate LOOP connections.", "connection", connection.id);
-    }
-  }
-
-  const duplicateIndex = new Map<string, FlowConnection[]>();
-  for (const connection of connections) {
-    const key = `${connection.fromContainerId}:${connection.toContainerId}:${connection.controlFlowType}`;
-    const list = duplicateIndex.get(key) ?? [];
-    list.push(connection);
-    duplicateIndex.set(key, list);
-  }
-  for (const duplicates of duplicateIndex.values()) {
-    if (duplicates.length > 1) {
-      for (const connection of duplicates) {
-        pushFinding("DUPLICATE_CONNECTION", "error", "Duplicate connection with same flow type detected.", "connection", connection.id);
-      }
-    }
-  }
-
-  const pairFlowTypes = new Map<string, Set<string>>();
-  for (const connection of connections) {
-    const key = `${connection.fromContainerId}:${connection.toContainerId}`;
-    const flows = pairFlowTypes.get(key) ?? new Set<string>();
-    flows.add(connection.controlFlowType);
-    pairFlowTypes.set(key, flows);
-  }
-  for (const [pairKey, flows] of pairFlowTypes.entries()) {
-    if (flows.size > 1) {
-      const [fromId, toId] = pairKey.split(":");
-      const pairConnections = connections.filter(
-        (connection) => connection.fromContainerId === fromId && connection.toContainerId === toId,
-      );
-      for (const connection of pairConnections) {
-        pushFinding(
-          "CONFLICTING_CONNECTION_TYPES",
-          "warning",
-          "Multiple flow types between the same source and target can be ambiguous.",
-          "connection",
-          connection.id,
-        );
-      }
-    }
-  }
-
-  const reachableFromStart = new Set<string>();
-  if (startContainer) {
-    const queue: string[] = [startContainer.id];
-    reachableFromStart.add(startContainer.id);
-    while (queue.length > 0) {
-      const current = queue.shift();
-      if (!current) {
-        continue;
-      }
-      for (const edge of outgoingMap.get(current) ?? []) {
-        if (!reachableFromStart.has(edge.toContainerId)) {
-          reachableFromStart.add(edge.toContainerId);
-          queue.push(edge.toContainerId);
-        }
-      }
-    }
-  }
-
-  for (const container of containers) {
-    const incoming = incomingMap.get(container.id) ?? [];
-    const outgoing = outgoingMap.get(container.id) ?? [];
-    const isStart = startContainer?.id === container.id;
-    const isTerminalType = container.containerType === "output" || container.containerType === "external";
-    if (!isStart && incoming.length === 0 && outgoing.length === 0) {
-      pushFinding("ORPHAN_CONTAINER", "warning", "Container is isolated with no incoming or outgoing connections.", "container", container.id);
-    }
-    if (!isStart && startContainer && !reachableFromStart.has(container.id)) {
-      pushFinding("UNREACHABLE_CONTAINER", "error", "Container is unreachable from START.", "container", container.id);
-    }
-    if (!isStart && outgoing.length === 0 && !isTerminalType) {
-      pushFinding("DEAD_END_CONTAINER", "warning", "Container has no outgoing path and may dead-end the workflow.", "container", container.id);
-    }
-    if (container.containerType === "decision") {
-      const decisionOut = outgoing.filter((edge) => edge.controlFlowType !== "ERROR");
-      if (decisionOut.length < 2) {
-        pushFinding("DECISION_NOT_BRANCHING", "warning", "Decision container should branch to at least two outcomes.", "container", container.id);
-      }
-    }
-    const outgoingTypes = new Set(outgoing.map((edge) => edge.controlFlowType));
-    const branchTypes = new Set(Array.from(outgoingTypes).filter((flowType) => flowType === "AND" || flowType === "OR" || flowType === "XOR"));
-    if (branchTypes.size > 1) {
-      pushFinding(
-        "MIXED_BRANCH_TYPES",
-        "warning",
-        "Container mixes AND/OR/XOR branch types; consider using a single branching semantic.",
-        "container",
-        container.id,
-      );
-    }
-    if (branchTypes.size === 1) {
-      const branchFlow = Array.from(branchTypes)[0];
-      const branchCount = outgoing.filter((edge) => edge.controlFlowType === branchFlow).length;
-      if (branchCount < 2) {
-        pushFinding("BRANCH_WITH_SINGLE_PATH", "warning", `${branchFlow} branch requires at least two outgoing connections.`, "container", container.id);
-      }
-    }
-  }
-
-  const mergeByTarget = new Map(mergeNodes.map((mergeNode) => [mergeNode.targetContainerId, mergeNode]));
-  for (const mergeNode of mergeNodes) {
-    if (!containerById.has(mergeNode.targetContainerId)) {
-      pushFinding("MERGE_TARGET_MISSING", "error", "Merge node target container does not exist.", "mergeNode", mergeNode.id);
-      continue;
-    }
-    const incoming = incomingMap.get(mergeNode.targetContainerId) ?? [];
-    if (incoming.length < 2) {
-      pushFinding("MERGE_WITHOUT_ENOUGH_INPUTS", "warning", "Merge node target needs at least two incoming connections.", "mergeNode", mergeNode.id);
-    }
-    const incomingBranchTypes = incoming
-      .map((edge) => edge.controlFlowType)
-      .filter((flowType) => flowType === "AND" || flowType === "OR" || flowType === "XOR");
-    if (incomingBranchTypes.length > 0 && incomingBranchTypes.some((flowType) => flowType !== mergeNode.mergeLogicType)) {
-      pushFinding(
-        "MERGE_LOGIC_MISMATCH",
-        "warning",
-        `Merge logic ${mergeNode.mergeLogicType} does not match incoming branch flow types.`,
-        "mergeNode",
-        mergeNode.id,
-      );
-    }
-  }
-
-  for (const container of containers) {
-    const incoming = incomingMap.get(container.id) ?? [];
-    if (incoming.length > 1 && !mergeByTarget.has(container.id)) {
-      pushFinding("MISSING_MERGE_NODE", "info", "Container has multiple incoming paths without an explicit merge node.", "container", container.id);
-    }
-  }
-
-  const localSubflowCalls = subflowCalls.filter((call) => call.workflowId === workflowId);
-  for (const subflowCall of localSubflowCalls) {
-    if (!containerById.has(subflowCall.sourceContainerId)) {
-      pushFinding(
-        "SUBFLOW_SOURCE_MISSING",
-        "error",
-        "Subflow call source container no longer exists in this workflow.",
-        "subflowCall",
-        subflowCall.id,
-      );
-      continue;
-    }
-    if (subflowCall.targetWorkflowId === workflowId) {
-      pushFinding(
-        "SUBFLOW_SELF_REFERENCE",
-        "error",
-        "Subflow call cannot target the same workflow.",
-        "subflowCall",
-        subflowCall.id,
-      );
-      continue;
-    }
-    const targetWorkflow = workflowById.get(subflowCall.targetWorkflowId);
-    if (!targetWorkflow) {
-      pushFinding("SUBFLOW_TARGET_MISSING", "error", "Subflow call target workflow does not exist.", "subflowCall", subflowCall.id);
-      continue;
-    }
-    const targetContract = contractByWorkflowId.get(subflowCall.targetWorkflowId);
-    if (!targetContract) {
-      pushFinding(
-        "SUBFLOW_TARGET_CONTRACT_MISSING",
-        "warning",
-        `Subflow target "${targetWorkflow.name}" has no declared interface contract.`,
-        "subflowCall",
-        subflowCall.id,
-      );
-      continue;
-    }
-    const providedInputs = new Set(subflowCall.providedInputs.map((token) => token.toLowerCase()));
-    const expectedOutputs = new Set(subflowCall.expectedOutputs.map((token) => token.toLowerCase()));
-    const requiredInputs = targetContract.inputs.map((token) => token.toLowerCase());
-    const declaredOutputs = new Set(targetContract.outputs.map((token) => token.toLowerCase()));
-    const missingInputs = requiredInputs.filter((token) => !providedInputs.has(token));
-    if (missingInputs.length > 0) {
-      pushFinding(
-        "SUBFLOW_INPUT_MISMATCH",
-        "error",
-        `Subflow call is missing required target inputs: ${missingInputs.join(", ")}.`,
-        "subflowCall",
-        subflowCall.id,
-      );
-    }
-    const unsupportedOutputs = Array.from(expectedOutputs).filter((token) => !declaredOutputs.has(token));
-    if (unsupportedOutputs.length > 0) {
-      pushFinding(
-        "SUBFLOW_OUTPUT_MISMATCH",
-        "warning",
-        `Subflow call expects undeclared target outputs: ${unsupportedOutputs.join(", ")}.`,
-        "subflowCall",
-        subflowCall.id,
-      );
-    }
-  }
-
-  const callGraph = new Map<string, Set<string>>();
-  for (const subflowCall of subflowCalls) {
-    const targets = callGraph.get(subflowCall.workflowId) ?? new Set<string>();
-    targets.add(subflowCall.targetWorkflowId);
-    callGraph.set(subflowCall.workflowId, targets);
-  }
-  const recursionVisited = new Set<string>();
-  const recursionPath = new Set<string>();
-  let recursionDetected = false;
-  const detectRecursion = (currentWorkflowId: string) => {
-    if (recursionPath.has(currentWorkflowId)) {
-      recursionDetected = true;
-      return;
-    }
-    if (recursionVisited.has(currentWorkflowId)) {
-      return;
-    }
-    recursionVisited.add(currentWorkflowId);
-    recursionPath.add(currentWorkflowId);
-    for (const targetWorkflowId of callGraph.get(currentWorkflowId) ?? []) {
-      detectRecursion(targetWorkflowId);
-    }
-    recursionPath.delete(currentWorkflowId);
-  };
-  detectRecursion(workflowId);
-  if (recursionDetected) {
-    pushFinding(
-      "SUBFLOW_RECURSION_DETECTED",
-      "error",
-      "Subflow recursion detected. Composition chains must remain acyclic.",
-      "workflow",
-      workflowId,
-    );
-  }
-
-  findings.push(
-    ...buildVariableValidationFindings(
-      workflowId,
-      projectId,
-      workflowVariables,
-      parameterMappings,
-      connections,
-      subflowCalls,
-    ),
-  );
-
-  findings.sort((a, b) => {
-    const severityRank: Record<ValidationSeverity, number> = { error: 0, warning: 1, info: 2 };
-    const rankDiff = severityRank[a.severity] - severityRank[b.severity];
-    if (rankDiff !== 0) {
-      return rankDiff;
-    }
-    return a.message.localeCompare(b.message);
-  });
-
-  return findings;
-};
-
 const normalizeError = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const parseContractTokens = (value: string) =>
-  Array.from(
-    new Set(
-      value
-        .split(",")
-        .map((token) => token.trim().toLowerCase())
-        .filter((token) => token.length > 0),
-    ),
-  );
-
-const DEFAULT_SCENARIO_ASSERTIONS: TestScenarioAssertion[] = [
-  {
-    id: "assert-1",
-    assertionType: "no_validation_errors",
-    message: "Workflow should have no validation errors before scenario run.",
-  },
-];
-
-const formatScenarioAssertions = (assertions: TestScenarioAssertion[]) =>
-  JSON.stringify(assertions.length > 0 ? assertions : DEFAULT_SCENARIO_ASSERTIONS, null, 2);
-
-const validateScenarioAssertions = (assertions: TestScenarioAssertion[]) => {
-  for (const assertion of assertions) {
-    if (!assertion.id?.trim()) {
-      throw new Error("Every assertion requires an id.");
-    }
-    if (assertion.assertionType === "context_equals") {
-      if (!assertion.contextKey?.trim()) {
-        throw new Error("context_equals assertions require contextKey.");
-      }
-      if (!Object.prototype.hasOwnProperty.call(assertion, "expectedValue")) {
-        throw new Error("context_equals assertions require expectedValue. Use null explicitly when null is expected.");
-      }
-    }
-    if (
-      (assertion.assertionType === "visited_container" ||
-        assertion.assertionType === "visited_connection" ||
-        assertion.assertionType === "terminal_container") &&
-      !assertion.targetId?.trim()
-    ) {
-      throw new Error(`${assertion.assertionType} assertions require targetId.`);
-    }
-  }
-};
 
 export default function App() {
   const [view, setView] = useState<AppView>("projects");
@@ -740,24 +389,22 @@ export default function App() {
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>("");
   const [selectedContainerId, setSelectedContainerId] = useState<string>("");
+  const [selectedConnectionId, setSelectedConnectionId] = useState<string>("");
+  const [connectionDraft, setConnectionDraft] = useState<ConnectionDraft>({ id: "", controlFlowType: "THEN", label: "" });
   const [collapsedContainerIds, setCollapsedContainerIds] = useState<Set<string>>(new Set());
   const [zoomPercent, setZoomPercent] = useState<number>(100);
   const [canvasPan, setCanvasPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [nodePositionOverrides, setNodePositionOverrides] = useState<Record<string, { x: number; y: number }>>({});
   const [notice, setNotice] = useState<Notice>(null);
-  const [busy, setBusy] = useState<boolean>(false);
-  const [leftCollapsed, setLeftCollapsed] = useState<boolean>(() => localStorage.getItem("leftCollapsed") === "1");
-  const [rightCollapsed, setRightCollapsed] = useState<boolean>(() => localStorage.getItem("rightCollapsed") === "1");
-  const [mobilePanel, setMobilePanel] = useState<MobileEditorPanel>("canvas");
-  const [openSections, setOpenSections] = useState<Record<PanelSection, boolean>>({
-    container: true,
-    danger: false,
-  });
-
+  const [busy, setBusyState] = useState<boolean>(false);
+  /** Same as busy, but up to date right away, so the file sync never runs in the middle of a change. */
+  const busyRef = useRef<boolean>(false);
+  const setBusy = (value: boolean) => {
+    busyRef.current = value;
+    setBusyState(value);
+  };
   const [projectName, setProjectName] = useState<string>("");
   const [projectDescription, setProjectDescription] = useState<string>("");
-  const [workflowName, setWorkflowName] = useState<string>("");
-  const [workflowDescription, setWorkflowDescription] = useState<string>("");
 
   const [containerDraft, setContainerDraft] = useState<ContainerInput>({
     workflowId: "",
@@ -769,8 +416,26 @@ export default function App() {
     metadata: {},
   });
   const [importText, setImportText] = useState<string>("");
-  const [exportText, setExportText] = useState<string>("");
-  const [importExportModalOpen, setImportExportModalOpen] = useState<boolean>(false);
+  const [replaceOnImport, setReplaceOnImport] = useState<boolean>(false);
+  const importCheck = useMemo(() => (importText.trim() ? parseFunctionMap(importText) : null), [importText]);
+  const fitWhenReadyRef = useRef<string | null>(null);
+  /** File the text in the import dialog came from, and whether to stay linked to it. */
+  const [importPath, setImportPath] = useState<string | null>(null);
+  const [linkOnImport, setLinkOnImport] = useState<boolean>(false);
+  const [checkOpen, setCheckOpen] = useState<boolean>(false);
+  const [mapUpdate, setMapUpdate] = useState<{ title: string; changes: MapChange[] } | null>(null);
+  const [aiDialog, setAiDialog] = useState<{ fixProblems: boolean } | null>(null);
+  const [fileDialogOpen, setFileDialogOpen] = useState<boolean>(false);
+  const [fileState, setFileState] = useState<FileState>({ kind: "ok" });
+  /** The linked file as last read. */
+  const linkedFileRef = useRef<{ text: string; stamp: string; map: FunctionMapResult; seen: number } | null>(null);
+  const lastSyncRef = useRef<string>("");
+  /** Maps to go back to, after opening one from a step. */
+  const [mapTrail, setMapTrail] = useState<string[]>([]);
+  const [transferDialog, setTransferDialog] = useState<"import" | "export" | null>(null);
+  const [connectFromId, setConnectFromId] = useState<string | null>(null);
+  const [newStepId, setNewStepId] = useState<string | null>(null);
+  const bottomBarRef = useRef<HTMLDivElement | null>(null);
 
   const [reuseSourceProjectId, setReuseSourceProjectId] = useState<string>("");
   const [reuseSourceWorkflowId, setReuseSourceWorkflowId] = useState<string>("");
@@ -778,45 +443,25 @@ export default function App() {
   const [reuseNotes, setReuseNotes] = useState<string>("");
   const [templateName, setTemplateName] = useState<string>("");
   const [projectTemplateId, setProjectTemplateId] = useState<StarterTemplateId>("blank");
-  const [onboardingSkipped, setOnboardingSkipped] = useState<boolean>(() => localStorage.getItem("onboardingSkipped") === "1");
   // Core declutter: keep strict gate disabled so hidden validation does not block editing.
-  const strictValidationEnabled = false;
   const [canvasEdges, setCanvasEdges] = useState<CanvasEdge[]>([]);
   const [canvasMergeJunctions, setCanvasMergeJunctions] = useState<CanvasMergeJunction[]>([]);
   const [miniMapNodes, setMiniMapNodes] = useState<MiniMapNode[]>([]);
   const [miniMapViewport, setMiniMapViewport] = useState<MiniMapViewport | null>(null);
-  const [miniMapVisible, setMiniMapVisible] = useState<boolean>(true);
+  const [miniMapVisible, setMiniMapVisible] = useState<boolean>(false);
   const [connectionDragPreview, setConnectionDragPreview] = useState<ConnectionDragPreview | null>(null);
   const [hoveredConnectionId, setHoveredConnectionId] = useState<string | null>(null);
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState | null>(null);
   const [projectModal, setProjectModal] = useState<ProjectModalState | null>(null);
   const [workflowCreateModal, setWorkflowCreateModal] = useState<WorkflowCreateModalState | null>(null);
-  const [panelCreateModal, setPanelCreateModal] = useState<PanelCreateModalState | null>(null);
   const [mergeNodeModal, setMergeNodeModal] = useState<MergeNodeModalState | null>(null);
   const [commentModal, setCommentModal] = useState<CommentModalState | null>(null);
-  const [subflowCallModal, setSubflowCallModal] = useState<SubflowCallModalState | null>(null);
-  const [variableModal, setVariableModal] = useState<VariableModalState | null>(null);
-  const [mappingModal, setMappingModal] = useState<ParameterMappingModalState | null>(null);
-  const [testScenarioModal, setTestScenarioModal] = useState<TestScenarioModalState | null>(null);
-  const [scenarioRunResults, setScenarioRunResults] = useState<Record<string, ScenarioRunResult>>({});
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [commandQuery, setCommandQuery] = useState<string>("");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [workflowContractInputsText, setWorkflowContractInputsText] = useState<string>("");
-  const [workflowContractOutputsText, setWorkflowContractOutputsText] = useState<string>("");
   const [commentFilter, setCommentFilter] = useState<"all" | "open" | "resolved">("open");
   const [commentSearch, setCommentSearch] = useState<string>("");
-  const [simulationDecisionPolicy, setSimulationDecisionPolicy] = useState<SimulationDecisionPolicy>("first");
-  const [simulationMaxSteps, setSimulationMaxSteps] = useState<number>(200);
-  const [simulationSpeedMs, setSimulationSpeedMs] = useState<number>(700);
-  const [simulationContextText, setSimulationContextText] = useState<string>('{\n  "default": true\n}');
-  const [simulationRunning, setSimulationRunning] = useState<boolean>(false);
-  const [simulationActiveContainerIds, setSimulationActiveContainerIds] = useState<string[]>([]);
-  const [simulationActiveConnectionIds, setSimulationActiveConnectionIds] = useState<string[]>([]);
-  const [simulationTimeline, setSimulationTimeline] = useState<SimulationEvent[]>([]);
-  const [simulationStepCount, setSimulationStepCount] = useState<number>(0);
   const [saveState, setSaveState] = useState<"saving" | "saved" | "error">("saved");
-  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [, setLastActionLabel] = useState<string>("");
   const [undoCount, setUndoCount] = useState<number>(0);
   const [redoCount, setRedoCount] = useState<number>(0);
@@ -833,17 +478,17 @@ export default function App() {
   const nodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const autosaveTimerRef = useRef<number | null>(null);
   const autosaveRetryRef = useRef<(() => Promise<void>) | null>(null);
-  const simulationTimerRef = useRef<number | null>(null);
-  const simulationContextRef = useRef<Record<string, unknown>>({});
-  const simulationVariablesRef = useRef<WorkflowVariable[]>([]);
-  const simulationMappingsRef = useRef<ParameterMapping[]>([]);
-  const simulationCallStackRef = useRef<SimulationCallFrame[]>([]);
-  const simulationRunCounterRef = useRef<number>(0);
   const historyRef = useRef<{ undo: HistoryCommand[]; redo: HistoryCommand[] }>({ undo: [], redo: [] });
+  /** Old id -> new id of everything that undo or redo created again, so older undo steps still find it. */
+  const replacedIdsRef = useRef(new Map<string, string>());
   const historyBusyRef = useRef<boolean>(false);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const contextMenuOpenerRef = useRef<HTMLElement | null>(null);
   const [showShortcutHelp, setShowShortcutHelp] = useState<boolean>(false);
+  const [settings, setSettings] = useState<Settings>(readSettings);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  /** Counts up when the window got another scale and the map has to be fitted again. */
+  const [scaleChanges, setScaleChanges] = useState<number>(0);
 
   const selectedProject = snapshot.projects.find((project) => project.id === selectedProjectId) ?? null;
   const workflowsInProject = useMemo(
@@ -870,60 +515,6 @@ export default function App() {
     () => snapshot.comments.filter((comment) => comment.workflowId === selectedWorkflowId),
     [snapshot.comments, selectedWorkflowId],
   );
-  const workflowContractsByWorkflowId = useMemo(() => {
-    const map = new Map<string, WorkflowContract>();
-    for (const contract of snapshot.workflowContracts) {
-      map.set(contract.workflowId, contract);
-    }
-    return map;
-  }, [snapshot.workflowContracts]);
-  const subflowCallsInWorkflow = useMemo(
-    () => snapshot.subflowCalls.filter((call) => call.workflowId === selectedWorkflowId),
-    [snapshot.subflowCalls, selectedWorkflowId],
-  );
-  const workflowVariablesInWorkflow = useMemo(() => {
-    const subflowIds = new Set(subflowCallsInWorkflow.map((call) => call.id));
-    return snapshot.workflowVariables.filter((variable) => {
-      if (variable.scope === "global" && variable.projectId === selectedProjectId) {
-        return true;
-      }
-      if (variable.scope === "workflow" && variable.workflowId === selectedWorkflowId) {
-        return true;
-      }
-      if (variable.scope === "step" && variable.workflowId === selectedWorkflowId) {
-        return true;
-      }
-      if (variable.scope === "subflow-call" && variable.subflowCallId && subflowIds.has(variable.subflowCallId)) {
-        return true;
-      }
-      return false;
-    });
-  }, [snapshot.workflowVariables, selectedProjectId, selectedWorkflowId, subflowCallsInWorkflow]);
-  const parameterMappingsInWorkflow = useMemo(
-    () => snapshot.parameterMappings.filter((mapping) => mapping.workflowId === selectedWorkflowId),
-    [snapshot.parameterMappings, selectedWorkflowId],
-  );
-  const testScenariosInWorkflow = useMemo(
-    () => snapshot.testScenarios.filter((scenario) => scenario.workflowId === selectedWorkflowId),
-    [snapshot.testScenarios, selectedWorkflowId],
-  );
-  const visibleVariableNames = useMemo(() => {
-    const subflowCallId =
-      subflowCallsInWorkflow.find((call) => call.sourceContainerId === selectedContainerId)?.id ?? null;
-    return listVisibleVariableNames(
-      snapshot.workflowVariables,
-      selectedProjectId,
-      selectedWorkflowId,
-      selectedContainerId,
-      subflowCallId,
-    );
-  }, [
-    snapshot.workflowVariables,
-    selectedProjectId,
-    selectedWorkflowId,
-    selectedContainerId,
-    subflowCallsInWorkflow,
-  ]);
   const commentCountByContainer = useMemo(() => {
     const map = new Map<string, number>();
     for (const comment of commentsInWorkflow) {
@@ -961,6 +552,73 @@ export default function App() {
     });
   }, [commentsInWorkflow, commentFilter, commentSearch]);
   const selectedContainer = containersInWorkflow.find((container) => container.id === selectedContainerId) ?? null;
+  const selectedConnection = connectionsInWorkflow.find((connection) => connection.id === selectedConnectionId) ?? null;
+  const appMap: AppMap | null = selectedWorkflow && {
+    workflow: selectedWorkflow,
+    steps: containersInWorkflow,
+    connections: connectionsInWorkflow,
+    mergeNodes: mergeNodesInWorkflow,
+  };
+  const linkedFile = snapshot.workflowFiles.find((file) => file.workflowId === selectedWorkflowId) ?? null;
+  const findings = useMemo(
+    () =>
+      checkMap(containersInWorkflow, connectionsInWorkflow, {
+        mapName: selectedWorkflow?.name,
+        maps: workflowsInProject.map((workflow) => ({
+          name: workflow.name,
+          opens: snapshot.containers.filter((step) => step.workflowId === workflow.id).map(openedMapOf).filter(Boolean),
+        })),
+      }),
+    [containersInWorkflow, connectionsInWorkflow, selectedWorkflow?.name, workflowsInProject, snapshot.containers],
+  );
+  /** Problems are always marked on the map; hints only while the check is open. */
+  const findingByStep = useMemo(() => {
+    const map = new Map<string, Finding>();
+    for (const finding of findings) {
+      if (finding.stepId && !map.has(finding.stepId) && (finding.level === "problem" || checkOpen)) {
+        map.set(finding.stepId, finding);
+      }
+    }
+    return map;
+  }, [findings, checkOpen]);
+  /** Where the changes that just came in are on the map. */
+  const mapMarks = useMemo(() => {
+    const keys = stepKeys(containersInWorkflow);
+    const idOf = new Map([...keys].map(([id, key]) => [key, id]));
+    const steps = new Map<string, "new" | "changed">();
+    const connections = new Map<MapChange, string>();
+    for (const change of mapUpdate?.changes ?? []) {
+      const stepId = change.stepId && (idOf.get(change.stepId) ?? change.stepId);
+      if (stepId && change.kind !== "removed") {
+        steps.set(stepId, change.kind);
+      }
+      const { from, to, controlFlowType } = change.connection ?? {};
+      const connection = connectionsInWorkflow.find(
+        (link) =>
+          keys.get(link.fromContainerId) === from && keys.get(link.toContainerId) === to && link.controlFlowType === controlFlowType,
+      );
+      if (connection) {
+        connections.set(change, connection.id);
+      }
+    }
+    return { idOf, steps, connections, connectionIds: new Set(connections.values()) };
+  }, [mapUpdate, containersInWorkflow, connectionsInWorkflow]);
+  const sidePanelOpen = Boolean(selectedWorkflow && (mapUpdate || checkOpen));
+  const connectionIsDirty = Boolean(
+    selectedConnection &&
+      connectionDraft.id === selectedConnection.id &&
+      (connectionDraft.controlFlowType !== selectedConnection.controlFlowType ||
+        connectionDraft.label.trim() !== (selectedConnection.label ?? "")),
+  );
+  /** Only one thing is chosen at a time: a step or a connection. An empty id closes the form. */
+  const selectStep = (id: string) => {
+    setSelectedContainerId(id);
+    setSelectedConnectionId("");
+  };
+  const selectConnection = (id: string) => {
+    setSelectedContainerId("");
+    setSelectedConnectionId(id);
+  };
   const startContainerId =
     containersInWorkflow.find(
       (container) =>
@@ -975,33 +633,19 @@ export default function App() {
       ((selectedContainer.metadata?.system as string | undefined) === "start" ||
         selectedContainer.title.toUpperCase() === "START"),
   );
-  const onboardingSteps: OnboardingStep[] = [
-    { label: "Create or open a project", done: Boolean(selectedProjectId) },
-    { label: "Create a workflow", done: Boolean(selectedWorkflowId) },
-    {
-      label: "Add your first container",
-      done: containersInWorkflow.some(
-        (container) => (container.metadata?.system as string | undefined) !== "start" && container.title.toUpperCase() !== "START",
-      ),
-    },
-    { label: "Add your first connection", done: connectionsInWorkflow.length > 0 },
-  ];
+  const stepIsDirty = Boolean(
+    selectedContainer &&
+      !isStartContainerSelected &&
+      (containerDraft.title !== selectedContainer.title ||
+        (containerDraft.description ?? "") !== (selectedContainer.description ?? "") ||
+        containerDraft.containerType !== selectedContainer.containerType ||
+        containerDraft.color !== selectedContainer.color ||
+        (containerDraft.parentContainerId ?? null) !== selectedContainer.parentContainerId ||
+        STEP_DETAILS.some((name) => (containerDraft.metadata?.[name] ?? "") !== (selectedContainer.metadata?.[name] ?? ""))),
+  );
   const sourceWorkflows = snapshot.workflows.filter((workflow) => workflow.projectId === reuseSourceProjectId);
   const containerTemplates = snapshot.containerTemplates;
-  const totalProjectCount = snapshot.projects.length;
-  const totalWorkflowCount = snapshot.workflows.length;
-  const totalContainerCount = snapshot.containers.length;
-  const selectedWorkflowContract = selectedWorkflowId ? workflowContractsByWorkflowId.get(selectedWorkflowId) ?? null : null;
 
-  useEffect(() => {
-    if (!selectedWorkflowId) {
-      setWorkflowContractInputsText("");
-      setWorkflowContractOutputsText("");
-      return;
-    }
-    setWorkflowContractInputsText((selectedWorkflowContract?.inputs ?? []).join(", "));
-    setWorkflowContractOutputsText((selectedWorkflowContract?.outputs ?? []).join(", "));
-  }, [selectedWorkflowId, selectedWorkflowContract?.inputs, selectedWorkflowContract?.outputs]);
   const containerById = useMemo(() => {
     const map = new Map<string, FlowContainer>();
     for (const container of containersInWorkflow) {
@@ -1009,71 +653,6 @@ export default function App() {
     }
     return map;
   }, [containersInWorkflow]);
-  const simulationContainerById = useMemo(() => {
-    const map = new Map<string, FlowContainer>();
-    for (const container of snapshot.containers) {
-      map.set(container.id, container);
-    }
-    return map;
-  }, [snapshot.containers]);
-  const simulationOutgoingConnectionsByContainer = useMemo(() => {
-    const map = new Map<string, FlowConnection[]>();
-    for (const connection of snapshot.connections) {
-      const list = map.get(connection.fromContainerId) ?? [];
-      list.push(connection);
-      map.set(connection.fromContainerId, list);
-    }
-    for (const [, list] of map) {
-      list.sort((a, b) => a.id.localeCompare(b.id));
-    }
-    return map;
-  }, [snapshot.connections]);
-  const simulationMergeNodeByTargetContainer = useMemo(() => {
-    const map = new Map<string, MergeNode>();
-    for (const mergeNode of snapshot.mergeNodes) {
-      map.set(mergeNode.targetContainerId, mergeNode);
-    }
-    return map;
-  }, [snapshot.mergeNodes]);
-  const simulationSubflowCallBySourceContainerId = useMemo(() => {
-    const map = new Map<string, SubflowCall>();
-    for (const subflowCall of snapshot.subflowCalls) {
-      if (!map.has(subflowCall.sourceContainerId)) {
-        map.set(subflowCall.sourceContainerId, subflowCall);
-      }
-    }
-    return map;
-  }, [snapshot.subflowCalls]);
-  const simulationStartContainerByWorkflowId = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const container of snapshot.containers) {
-      const isStart =
-        (container.metadata?.system as string | undefined) === "start" || container.title.toUpperCase() === "START";
-      if (isStart && !map.has(container.workflowId)) {
-        map.set(container.workflowId, container.id);
-      }
-    }
-    return map;
-  }, [snapshot.containers]);
-  const simulationWorkflowById = useMemo(() => {
-    const map = new Map<string, (typeof snapshot.workflows)[number]>();
-    for (const workflow of snapshot.workflows) {
-      map.set(workflow.id, workflow);
-    }
-    return map;
-  }, [snapshot.workflows]);
-  const subflowCallById = useMemo(() => {
-    const map = new Map<string, SubflowCall>();
-    for (const subflowCall of snapshot.subflowCalls) {
-      map.set(subflowCall.id, subflowCall);
-    }
-    return map;
-  }, [snapshot.subflowCalls]);
-
-  useEffect(() => {
-    simulationVariablesRef.current = snapshot.workflowVariables;
-    simulationMappingsRef.current = parameterMappingsInWorkflow;
-  }, [snapshot.workflowVariables, parameterMappingsInWorkflow]);
 
   const childMap = useMemo(() => {
     const map = new Map<string | null, FlowContainer[]>();
@@ -1103,102 +682,33 @@ export default function App() {
       hideChildren(collapsedId);
     }
 
-    const outgoing = new Map<string, string[]>();
-    const incoming = new Map<string, number>();
-    for (const connection of connectionsInWorkflow) {
-      const list = outgoing.get(connection.fromContainerId) ?? [];
-      list.push(connection.toContainerId);
-      outgoing.set(connection.fromContainerId, list);
-      incoming.set(connection.toContainerId, (incoming.get(connection.toContainerId) ?? 0) + 1);
-      if (!incoming.has(connection.fromContainerId)) {
-        incoming.set(connection.fromContainerId, incoming.get(connection.fromContainerId) ?? 0);
-      }
-    }
-
-    const levelMap = new Map<string, number>();
-    const queue: string[] = [];
-    if (startContainerId && !hiddenByCollapse.has(startContainerId)) {
-      levelMap.set(startContainerId, 0);
-      queue.push(startContainerId);
-    } else {
-      for (const container of containersInWorkflow) {
-        if ((incoming.get(container.id) ?? 0) === 0 && !hiddenByCollapse.has(container.id)) {
-          if (!levelMap.has(container.id)) {
-            levelMap.set(container.id, 0);
-            queue.push(container.id);
-          }
-        }
-      }
-    }
-
-    while (queue.length > 0) {
-      const current = queue.shift();
-      if (!current) {
-        continue;
-      }
-      const currentLevel = levelMap.get(current) ?? 0;
-      for (const nextId of outgoing.get(current) ?? []) {
-        if (hiddenByCollapse.has(nextId)) {
-          continue;
-        }
-        const nextLevel = currentLevel + 1;
-        const existing = levelMap.get(nextId);
-        if (existing == null || nextLevel < existing) {
-          levelMap.set(nextId, nextLevel);
-          queue.push(nextId);
-        }
-      }
-    }
-
-    let fallbackLevel = Math.max(...Array.from(levelMap.values()), -1) + 1;
-    for (const container of containersInWorkflow) {
-      if (hiddenByCollapse.has(container.id)) {
-        continue;
-      }
-      if (!levelMap.has(container.id)) {
-        levelMap.set(container.id, fallbackLevel);
-        fallbackLevel += 1;
-      }
-    }
-
-    const rowMap = new Map<number, FlowContainer[]>();
-    for (const container of containersInWorkflow) {
-      if (hiddenByCollapse.has(container.id)) {
-        continue;
-      }
-      const level = levelMap.get(container.id);
-      if (level == null) {
-        continue;
-      }
-      const row = rowMap.get(level) ?? [];
-      row.push(container);
-      rowMap.set(level, row);
-    }
-
-    // Build free-form positioned nodes. Stored x/y wins; otherwise we seed a
-    // left-to-right layered layout (level -> column, index -> row) so existing
-    // workflows and brand-new nodes still appear sensibly arranged.
+    // Stored x/y wins; steps without a position get the automatic layout.
+    const visible = containersInWorkflow
+      .filter((container) => !hiddenByCollapse.has(container.id))
+      .sort((a, b) => a.positionIndex - b.positionIndex);
+    const seededPositions = visible.some((container) => container.x == null || container.y == null)
+      ? layoutFlow(
+          visible.map((container) => ({ id: container.id, height: estimateNodeHeight(container) })),
+          connectionsInWorkflow.map(toLayoutEdge),
+          startContainerId ?? undefined,
+        )
+      : null;
     const nodes: PositionedNode[] = [];
     let maxX = 0;
     let maxY = 0;
-    const sortedLevels = Array.from(rowMap.entries()).sort((a, b) => a[0] - b[0]);
-    for (const [level, containers] of sortedLevels) {
-      const ordered = containers.slice().sort((a, b) => a.positionIndex - b.positionIndex);
-      ordered.forEach((container, indexInLevel) => {
-        const seededX = CANVAS_PADDING + level * (NODE_WIDTH + CANVAS_COL_GAP);
-        const seededY = CANVAS_PADDING + indexInLevel * (NODE_HEIGHT + CANVAS_ROW_GAP);
-        const hasStored = container.x != null && container.y != null;
-        const x = hasStored ? (container.x as number) : seededX;
-        const y = hasStored ? (container.y as number) : seededY;
-        nodes.push({ container, x, y, seeded: !hasStored });
-        maxX = Math.max(maxX, x);
-        maxY = Math.max(maxY, y);
-      });
+    for (const container of visible) {
+      const hasStored = container.x != null && container.y != null;
+      const seededPosition = seededPositions?.get(container.id);
+      const x = hasStored ? (container.x as number) : seededPosition?.x ?? CANVAS_PADDING;
+      const y = hasStored ? (container.y as number) : seededPosition?.y ?? CANVAS_PADDING;
+      nodes.push({ container, x, y, seeded: !hasStored });
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
     }
     const width = Math.max(640, maxX + NODE_WIDTH + CANVAS_PADDING);
     const height = Math.max(480, maxY + NODE_HEIGHT + CANVAS_PADDING);
     return { nodes, width, height };
-  }, [childMap, collapsedContainerIds, connectionsInWorkflow, containersInWorkflow, startContainerId]);
+  }, [childMap, collapsedContainerIds, connectionsInWorkflow, containersInWorkflow, startContainerId, settings]);
 
   const positionedNodes = canvasLayout.nodes;
   const canvasStageSize = useMemo(
@@ -1214,137 +724,10 @@ export default function App() {
     return map;
   }, [positionedNodes]);
 
-  const visibleContainerCount = positionedNodes.length;
-
   const visibleContainerIds = useMemo(
     () => positionedNodes.map((node) => node.container.id),
     [positionedNodes],
   );
-
-  const validationFindings = useMemo<WorkflowValidationFinding[]>(
-    () =>
-      buildWorkflowValidationFindings(
-        selectedWorkflowId,
-        selectedProjectId,
-        snapshot.workflows,
-        containersInWorkflow,
-        connectionsInWorkflow,
-        mergeNodesInWorkflow,
-        snapshot.workflowContracts,
-        snapshot.subflowCalls,
-        snapshot.workflowVariables,
-        snapshot.parameterMappings,
-      ),
-    [
-      selectedWorkflowId,
-      selectedProjectId,
-      snapshot.workflows,
-      containersInWorkflow,
-      connectionsInWorkflow,
-      mergeNodesInWorkflow,
-      snapshot.workflowContracts,
-      snapshot.subflowCalls,
-      snapshot.workflowVariables,
-      snapshot.parameterMappings,
-    ],
-  );
-
-  const projectValidationErrorCount = useMemo(() => {
-    if (!selectedProjectId) {
-      return 0;
-    }
-    const workflows = snapshot.workflows.filter((workflow) => workflow.projectId === selectedProjectId);
-    let errorCount = 0;
-    for (const workflow of workflows) {
-      const workflowContainers = snapshot.containers.filter((container) => container.workflowId === workflow.id);
-      const workflowConnections = snapshot.connections.filter((connection) => connection.workflowId === workflow.id);
-      const workflowMergeNodes = snapshot.mergeNodes.filter((mergeNode) => mergeNode.workflowId === workflow.id);
-      const findings = buildWorkflowValidationFindings(
-        workflow.id,
-        workflow.projectId,
-        snapshot.workflows,
-        workflowContainers,
-        workflowConnections,
-        workflowMergeNodes,
-        snapshot.workflowContracts,
-        snapshot.subflowCalls,
-        snapshot.workflowVariables,
-        snapshot.parameterMappings,
-      );
-      errorCount += findings.filter((finding) => finding.severity === "error").length;
-    }
-    return errorCount;
-  }, [
-    selectedProjectId,
-    snapshot.workflows,
-    snapshot.containers,
-    snapshot.connections,
-    snapshot.mergeNodes,
-    snapshot.workflowContracts,
-    snapshot.subflowCalls,
-    snapshot.workflowVariables,
-    snapshot.parameterMappings,
-  ]);
-
-  const validationCounts = useMemo<Record<ValidationSeverity, number>>(
-    () => ({
-      error: validationFindings.filter((finding) => finding.severity === "error").length,
-      warning: validationFindings.filter((finding) => finding.severity === "warning").length,
-      info: validationFindings.filter((finding) => finding.severity === "info").length,
-    }),
-    [validationFindings],
-  );
-
-  const containerValidationSeverityById = useMemo<Record<string, ValidationSeverity | undefined>>(() => {
-    const map: Record<string, ValidationSeverity | undefined> = {};
-    const severityRank: Record<ValidationSeverity, number> = { info: 0, warning: 1, error: 2 };
-    const applySeverity = (containerId: string, severity: ValidationSeverity) => {
-      const current = map[containerId];
-      if (!current || severityRank[severity] > severityRank[current]) {
-        map[containerId] = severity;
-      }
-    };
-    for (const finding of validationFindings) {
-      if (finding.targetType === "container" && finding.targetId) {
-        applySeverity(finding.targetId, finding.severity);
-        continue;
-      }
-      if (finding.targetType === "subflowCall" && finding.targetId) {
-        const sourceContainerId = subflowCallById.get(finding.targetId)?.sourceContainerId;
-        if (sourceContainerId) {
-          applySeverity(sourceContainerId, finding.severity);
-        }
-        continue;
-      }
-      if (finding.targetType === "parameterMapping" && finding.targetId) {
-        const mapping = parameterMappingsInWorkflow.find((item) => item.id === finding.targetId);
-        if (mapping?.targetType === "container") {
-          applySeverity(mapping.targetId, finding.severity);
-        } else if (mapping?.targetType === "subflow_call") {
-          const sourceContainerId = subflowCallById.get(mapping.targetId)?.sourceContainerId;
-          if (sourceContainerId) {
-            applySeverity(sourceContainerId, finding.severity);
-          }
-        }
-      }
-    }
-    return map;
-  }, [validationFindings, subflowCallById, parameterMappingsInWorkflow]);
-
-  const connectionValidationSeverityById = useMemo<Record<string, ValidationSeverity | undefined>>(() => {
-    const map: Record<string, ValidationSeverity | undefined> = {};
-    const severityRank: Record<ValidationSeverity, number> = { info: 0, warning: 1, error: 2 };
-    for (const finding of validationFindings) {
-      if (finding.targetType !== "connection" || !finding.targetId) {
-        continue;
-      }
-      const current = map[finding.targetId];
-      if (!current || severityRank[finding.severity] > severityRank[current]) {
-        map[finding.targetId] = finding.severity;
-      }
-    }
-    return map;
-  }, [validationFindings]);
 
   const syncHistoryCounts = () => {
     setUndoCount(historyRef.current.undo.length);
@@ -1360,12 +743,23 @@ export default function App() {
       try {
         await api.getAppState();
         setSaveState("saved");
-        setLastSavedAt(Date.now());
       } catch {
         setSaveState("error");
       }
     }, 550);
   };
+
+  function latestId(id: string): string;
+  function latestId(id: string | null): string | null;
+  function latestId(id: string | null) {
+    let current = id;
+    while (current !== null && replacedIdsRef.current.has(current)) {
+      current = replacedIdsRef.current.get(current) ?? null;
+    }
+    return current;
+  }
+
+  const replaceId = (id: string, newId: string) => replacedIdsRef.current.set(latestId(id), newId);
 
   const pushHistoryCommand = (command: HistoryCommand) => {
     if (historyBusyRef.current) {
@@ -1417,8 +811,7 @@ export default function App() {
           : projectWorkflows[0]?.id ?? "";
       setSelectedWorkflowId(nextWorkflowId);
 
-      const hasCurrentContainer = data.containers.some((container) => container.id === selectedContainerId);
-      setSelectedContainerId(hasCurrentContainer ? selectedContainerId : "");
+      setSelectedContainerId((id) => (data.containers.some((container) => container.id === id) ? id : ""));
       if (view === "editor" && !nextProjectId) {
         setView("projects");
       }
@@ -1457,26 +850,29 @@ export default function App() {
   }, [notice]);
 
   useEffect(() => {
-    localStorage.setItem("leftCollapsed", leftCollapsed ? "1" : "0");
-  }, [leftCollapsed]);
-
-  useEffect(() => {
-    localStorage.setItem("rightCollapsed", rightCollapsed ? "1" : "0");
-  }, [rightCollapsed]);
-
-  useEffect(() => {
     setProjectName(selectedProject?.name ?? "");
     setProjectDescription(selectedProject?.description ?? "");
   }, [selectedProject?.id]);
 
   useEffect(() => {
-    setWorkflowName(selectedWorkflow?.name ?? "");
-    setWorkflowDescription(selectedWorkflow?.description ?? "");
     setContainerDraft((old) => ({ ...old, workflowId: selectedWorkflowId }));
     setConnectionDragPreview(null);
     setHoveredConnectionId(null);
+    setSelectedConnectionId("");
+    setConnectFromId(null);
+    setMapUpdate(null);
     closeContextMenu(false);
   }, [selectedWorkflowId]);
+
+  useEffect(() => {
+    if (selectedConnection) {
+      setConnectionDraft({
+        id: selectedConnection.id,
+        controlFlowType: selectedConnection.controlFlowType,
+        label: selectedConnection.label ?? "",
+      });
+    }
+  }, [selectedConnection?.id, selectedConnection?.controlFlowType, selectedConnection?.label]);
 
   useEffect(() => {
     closeContextMenu(false);
@@ -1513,11 +909,36 @@ export default function App() {
         metadata: selectedContainer.metadata ?? {},
       });
     }
-  }, [selectedContainer?.id]);
+    // Follows the stored values, so the form is also right after saving and undo.
+  }, [
+    selectedContainer?.id,
+    selectedContainer?.title,
+    selectedContainer?.description,
+    selectedContainer?.containerType,
+    selectedContainer?.color,
+    selectedContainer?.parentContainerId,
+    selectedContainer?.positionIndex,
+    JSON.stringify(selectedContainer?.metadata),
+  ]);
 
+  // A map the app arranged itself follows new sizes and spacing. Steps the user has moved stay where they are.
+  const arrangedForRef = useRef(settings);
   useEffect(() => {
-    setCanvasPan({ x: 0, y: 0 });
-  }, [selectedWorkflowId]);
+    const isNew = arrangedForRef.current.textSize !== settings.textSize || arrangedForRef.current.spacing !== settings.spacing;
+    arrangedForRef.current = settings;
+    if (isNew && view === "editor" && appMap && appMap.steps.length > 1 && isUntouched(toFunctionMap(appMap))) {
+      fitWhenReadyRef.current = selectedWorkflowId;
+      void autoArrangeCanvas(true);
+    }
+  }, [settings]);
+
+  // Both of these run before the screen is painted, so a map never shows up in the wrong place first.
+  useLayoutEffect(() => {
+    if (view === "editor") {
+      setCanvasPan({ x: 0, y: 0 });
+      fitWhenReadyRef.current = selectedWorkflowId;
+    }
+  }, [selectedWorkflowId, view]);
 
   useEffect(() => {
     if (
@@ -1535,14 +956,14 @@ export default function App() {
           workflowId: selectedWorkflowId,
           parentContainerId: null,
           title: "START",
-          description: "Entry point for this workflow",
+          description: "Entry point for this map",
           containerType: "step",
           color: "green",
           positionIndex: 0,
           metadata: { system: "start", fixed: true },
         });
         startProvisionedWorkflowIds.current.add(selectedWorkflowId);
-        await refresh("START container added to workflow.");
+        await refresh("START added to map.");
       } catch (error) {
         setNotice({ kind: "error", message: normalizeError(error) });
       } finally {
@@ -1559,7 +980,19 @@ export default function App() {
     }
     const stageRect = stageRef.current.getBoundingClientRect();
     const zoomScale = Math.max(0.1, zoomPercent / 100);
-    const edges: CanvasEdge[] = [];
+    const edges: EdgeRequest[] = [];
+    const cards = new Map<string, Rect>();
+    for (const container of containersInWorkflow) {
+      const rect = nodeRefs.current[container.id]?.getBoundingClientRect();
+      if (rect) {
+        cards.set(container.id, {
+          left: (rect.left - stageRect.left) / zoomScale,
+          top: (rect.top - stageRect.top) / zoomScale,
+          right: (rect.right - stageRect.left) / zoomScale,
+          bottom: (rect.bottom - stageRect.top) / zoomScale,
+        });
+      }
+    }
     for (const connection of connectionsInWorkflow) {
       const fromEl = nodeRefs.current[connection.fromContainerId];
       const toEl = nodeRefs.current[connection.toContainerId];
@@ -1570,19 +1003,34 @@ export default function App() {
       const fromContainerType = fromContainer?.containerType ?? "step";
       const outputPort = resolveOutputPortFromLabel(connection.label, fromContainerType);
       const fromRect = fromEl.getBoundingClientRect();
-      const toRect = toEl.getBoundingClientRect();
+      const source = cards.get(connection.fromContainerId);
+      const target = cards.get(connection.toContainerId);
+      if (!source || !target) {
+        continue;
+      }
       edges.push({
         id: connection.id,
-        x1: (fromRect.right - stageRect.left) / zoomScale,
+        from: connection.fromContainerId,
+        to: connection.toContainerId,
+        x1: source.right,
         y1: outputAnchorY(fromRect, stageRect.top, zoomScale, fromContainerType, outputPort),
-        x2: (toRect.left - stageRect.left) / zoomScale,
-        y2: (toRect.top + toRect.height / 2 - stageRect.top) / zoomScale,
-        controlFlowType: connection.controlFlowType,
-        label: connection.label,
+        x2: target.left,
+        y2: (target.top + target.bottom) / 2,
+        labelWidth: edgeLabelWidth(connection),
       });
     }
-    setCanvasEdges(edges);
-  }, [connectionsInWorkflow, containersInWorkflow, zoomPercent]);
+    const routes = routeEdges(edges, cards);
+    const connectionById = new Map(connectionsInWorkflow.map((connection) => [connection.id, connection]));
+    setCanvasEdges(
+      edges.flatMap((edge) => {
+        const route = routes.get(edge.id);
+        const connection = connectionById.get(edge.id);
+        return route && connection
+          ? [{ ...edge, ...route, controlFlowType: connection.controlFlowType, label: connection.label }]
+          : [];
+      }),
+    );
+  }, [connectionsInWorkflow, containersInWorkflow, zoomPercent, settings]);
 
   const drawMergeJunctions = useCallback(() => {
     if (!stageRef.current) {
@@ -1624,7 +1072,7 @@ export default function App() {
       }
       const mergeLogicType = explicitMerge?.mergeLogicType ?? inferredType;
       const labelBase = explicitMerge?.label?.trim();
-      const label = labelBase && labelBase.length > 0 ? labelBase : mergeLogicType;
+      const label = labelBase && labelBase.length > 0 ? labelBase : mergeLogicType === "MIXED" ? "" : mergeLogicType;
       junctions.push({
         id: explicitMerge?.id ?? `virtual-${targetContainerId}`,
         targetContainerId,
@@ -1728,18 +1176,18 @@ export default function App() {
       excludedConnectionId?: string,
     ) => {
       if (!selectedWorkflowId) {
-        return "Choose a workflow first.";
+        return "Choose a map first.";
       }
       const fromContainer = containersInWorkflow.find((container) => container.id === fromContainerId);
       const toContainer = containersInWorkflow.find((container) => container.id === toContainerId);
       if (!fromContainer || !toContainer) {
-        return "Connection endpoints must be containers in the selected workflow.";
+        return "Connection endpoints must be steps in the selected map.";
       }
       if (fromContainerId === toContainerId && controlFlowType !== "LOOP") {
-        return "Self-connection is only allowed for LOOP control flow.";
+        return "Only a loop can lead back to the same step.";
       }
       if (toContainerId === startContainerId) {
-        return "START container cannot be a connection target.";
+        return "Nothing can lead back to START.";
       }
       const duplicate = connectionsInWorkflow.some(
         (connection) =>
@@ -1749,7 +1197,7 @@ export default function App() {
           connection.controlFlowType === controlFlowType,
       );
       if (duplicate) {
-        return "Same connection already exists.";
+        return "These steps already have a connection of this type.";
       }
       return null;
     },
@@ -1773,6 +1221,7 @@ export default function App() {
     [getFirstValidControlFlowType],
   );
 
+  /** Returns the id of the new connection, or an empty text when it could not be created. */
   const createConnectionWithValidation = useCallback(
     async (
       input: { fromContainerId: string; toContainerId: string; controlFlowType: ControlFlowType; label?: string },
@@ -1781,7 +1230,7 @@ export default function App() {
       const validationError = getConnectionValidationError(input.fromContainerId, input.toContainerId, input.controlFlowType);
       if (validationError) {
         setNotice({ kind: "error", message: validationError });
-        return false;
+        return "";
       }
       try {
         setBusy(true);
@@ -1792,27 +1241,31 @@ export default function App() {
           controlFlowType: input.controlFlowType,
           label: input.label ?? "",
         };
-        let currentConnectionId = ((await api.createConnection(createInput)) as FlowConnection).id;
+        const connectionId = ((await api.createConnection(createInput)) as FlowConnection).id;
         pushHistoryCommand({
           label: "Create connection",
           undo: async () => {
-            await api.deleteConnection(currentConnectionId);
+            await api.deleteConnection(latestId(connectionId));
             await refresh();
           },
           redo: async () => {
-            const recreated = (await api.createConnection(createInput)) as FlowConnection;
-            currentConnectionId = recreated.id;
+            const recreated = (await api.createConnection({
+              ...createInput,
+              fromContainerId: latestId(createInput.fromContainerId),
+              toContainerId: latestId(createInput.toContainerId),
+            })) as FlowConnection;
+            replaceId(connectionId, recreated.id);
             await refresh();
           },
         });
         await refresh(successMessage);
         autosaveRetryRef.current = null;
         scheduleAutosaveStatus();
-        return true;
+        return connectionId;
       } catch (error) {
         setSaveState("error");
         setNotice({ kind: "error", message: normalizeError(error) });
-        return false;
+        return "";
       } finally {
         setBusy(false);
       }
@@ -1861,8 +1314,6 @@ export default function App() {
     zoomPercent,
     canvasPan.x,
     canvasPan.y,
-    leftCollapsed,
-    rightCollapsed,
     updateMiniMapData,
     updateMiniMapViewport,
   ]);
@@ -1930,20 +1381,23 @@ export default function App() {
       const hasOpenDialog = Boolean(
         projectModal ||
           workflowCreateModal ||
-          panelCreateModal ||
           mergeNodeModal ||
           commentModal ||
-          subflowCallModal ||
-          variableModal ||
-          mappingModal ||
-          testScenarioModal ||
           commandPaletteOpen ||
           contextMenu ||
           deleteDialog ||
           showShortcutHelp ||
-          importExportModalOpen,
+          settingsOpen ||
+          aiDialog ||
+          fileDialogOpen ||
+          transferDialog,
       );
       const isEditorShortcutContext = view === "editor" && !isTyping && !hasOpenDialog;
+      if (event.key === "," && event.ctrlKey && !hasOpenDialog) {
+        event.preventDefault();
+        setSettingsOpen(true);
+        return;
+      }
       if (event.key.toLowerCase() === "k" && event.ctrlKey) {
         if (!isEditorShortcutContext) {
           return;
@@ -1960,13 +1414,21 @@ export default function App() {
           setCommandPaletteOpen(false);
           return;
         }
+        if (isEditorShortcutContext) {
+          if (connectFromId) {
+            setConnectFromId(null);
+          } else {
+            void leaveStep(() => selectStep(""));
+          }
+          return;
+        }
       }
       if (event.key.toLowerCase() === "s" && event.ctrlKey) {
         if (!isEditorShortcutContext) {
           return;
         }
         event.preventDefault();
-        void refresh("State synced from local database.");
+        void refresh("Reloaded from the database.");
         return;
       }
       if (event.key.toLowerCase() === "z" && event.ctrlKey) {
@@ -2002,10 +1464,10 @@ export default function App() {
       }
       if (event.key.toLowerCase() === "n") {
         event.preventDefault();
-        openPanelCreateModal();
+        void addStep("step");
       } else if (event.key.toLowerCase() === "c") {
         event.preventDefault();
-        openConnectionCreateModal();
+        startConnect();
       } else if (event.key.toLowerCase() === "w") {
         event.preventDefault();
         openWorkflowCreateModal();
@@ -2021,32 +1483,40 @@ export default function App() {
       } else if (event.key === "Delete" && selectedContainerId) {
         event.preventDefault();
         void removeContainer();
+      } else if (event.key === "Delete" && selectedConnection) {
+        event.preventDefault();
+        void deleteConnection(selectedConnection.id);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     view,
+    snapshot,
+    containerDraft,
+    connectionDraft,
+    connectFromId,
+    zoomPercent,
+    canvasPan,
     selectedContainerId,
+    selectedConnectionId,
     selectedWorkflowId,
     projectModal,
     workflowCreateModal,
-    panelCreateModal,
     mergeNodeModal,
     commentModal,
-    subflowCallModal,
-    variableModal,
-    mappingModal,
-    testScenarioModal,
     commandPaletteOpen,
     contextMenu,
     deleteDialog,
     showShortcutHelp,
-    importExportModalOpen,
+    settingsOpen,
+    aiDialog,
+    fileDialogOpen,
+    transferDialog,
   ]);
 
   const resetContainerDraft = () => {
-    setSelectedContainerId("");
+    selectStep("");
     setContainerDraft({
       workflowId: selectedWorkflowId,
       parentContainerId: null,
@@ -2098,7 +1568,7 @@ export default function App() {
       workflowId: workflow.id,
       parentContainerId: null,
       title: "START",
-      description: "Entry point for this workflow",
+      description: "Entry point for this map",
       containerType: "step",
       color: "green",
       positionIndex: 0,
@@ -2155,43 +1625,6 @@ export default function App() {
     }
   };
 
-  const upsertWorkflow = async () => {
-    if (!selectedProjectId) {
-      setNotice({ kind: "error", message: "Choose a project first." });
-      return;
-    }
-    if (!workflowName.trim()) {
-      setNotice({ kind: "error", message: "Workflow name is required." });
-      return;
-    }
-    try {
-      setBusy(true);
-      if (selectedWorkflowId) {
-        await api.updateWorkflow(selectedWorkflowId, workflowName, workflowDescription);
-        await refresh("Workflow updated.");
-      } else {
-        const workflow = await api.createWorkflow(selectedProjectId, workflowName, workflowDescription);
-        startProvisionedWorkflowIds.current.add(workflow.id);
-        await api.createContainer({
-          workflowId: workflow.id,
-          parentContainerId: null,
-          title: "START",
-          description: "Entry point for this workflow",
-          containerType: "step",
-          color: "green",
-          positionIndex: 0,
-          metadata: { system: "start", fixed: true },
-        });
-        setSelectedWorkflowId(workflow.id);
-        await refresh("Workflow created.");
-      }
-    } catch (error) {
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const removeWorkflow = async () => {
     if (!selectedWorkflowId) {
       return;
@@ -2207,96 +1640,133 @@ export default function App() {
     }
   };
 
-  const upsertContainer = async () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
+  /** Returns false when the step could not be saved, so callers can keep the form open. */
+  const saveStep = async (): Promise<boolean> => {
+    if (!selectedContainerId || !stepIsDirty) {
+      return true;
     }
     if (!containerDraft.title.trim()) {
-      setNotice({ kind: "error", message: "Container title is required." });
-      return;
+      setNotice({ kind: "error", message: "Give the step a title first." });
+      return false;
     }
     try {
       setBusy(true);
-      if (selectedContainerId) {
-        const beforeContainer = containersInWorkflow.find((container) => container.id === selectedContainerId);
-        if (!beforeContainer) {
-          throw new Error("Selected container no longer exists.");
-        }
-        const afterContainer = (await api.updateContainer({
-          id: selectedContainerId,
-          parentContainerId: containerDraft.parentContainerId,
-          title: containerDraft.title,
-          description: containerDraft.description,
-          containerType: containerDraft.containerType,
-          color: containerDraft.color,
-          positionIndex: containerDraft.positionIndex ?? 0,
-          metadata: containerDraft.metadata,
-        })) as FlowContainer;
-        pushHistoryCommand({
-          label: "Update container",
-          undo: async () => {
-            await api.updateContainer({
-              id: afterContainer.id,
-              parentContainerId: beforeContainer.parentContainerId,
-              title: beforeContainer.title,
-              description: beforeContainer.description,
-              containerType: beforeContainer.containerType,
-              color: beforeContainer.color,
-              positionIndex: beforeContainer.positionIndex,
-              metadata: beforeContainer.metadata,
-            });
-            await refresh();
-          },
-          redo: async () => {
-            await api.updateContainer({
-              id: beforeContainer.id,
-              parentContainerId: afterContainer.parentContainerId,
-              title: afterContainer.title,
-              description: afterContainer.description,
-              containerType: afterContainer.containerType,
-              color: afterContainer.color,
-              positionIndex: afterContainer.positionIndex,
-              metadata: afterContainer.metadata,
-            });
-            await refresh();
-          },
-        });
-        await refresh("Container updated.");
-      } else {
-        const createInput: ContainerInput = {
-          workflowId: selectedWorkflowId,
-          parentContainerId: containerDraft.parentContainerId,
-          title: containerDraft.title,
-          description: containerDraft.description,
-          containerType: containerDraft.containerType,
-          color: containerDraft.color,
-          metadata: containerDraft.metadata,
-        };
-        let currentContainerId = ((await api.createContainer(createInput)) as FlowContainer).id;
-        pushHistoryCommand({
-          label: "Create container",
-          undo: async () => {
-            await api.deleteContainer(currentContainerId);
-            await refresh();
-          },
-          redo: async () => {
-            const recreated = (await api.createContainer(createInput)) as FlowContainer;
-            currentContainerId = recreated.id;
-            await refresh();
-          },
-        });
-        await refresh("Container created.");
+      const beforeContainer = containersInWorkflow.find((container) => container.id === selectedContainerId);
+      if (!beforeContainer) {
+        throw new Error("Selected container no longer exists.");
       }
+      const afterContainer = (await api.updateContainer({
+        id: selectedContainerId,
+        parentContainerId: containerDraft.parentContainerId,
+        title: containerDraft.title,
+        description: containerDraft.description,
+        containerType: containerDraft.containerType,
+        color: containerDraft.color,
+        positionIndex: containerDraft.positionIndex ?? 0,
+        metadata: Object.fromEntries(
+          Object.entries(containerDraft.metadata ?? {}).filter(
+            ([name]) => containerDraft.containerType === "ai" || !AI_DETAILS.includes(name),
+          ),
+        ),
+      })) as FlowContainer;
+      pushHistoryCommand({
+        label: "Update step",
+        undo: async () => {
+          await api.updateContainer({
+            id: latestId(afterContainer.id),
+            parentContainerId: latestId(beforeContainer.parentContainerId),
+            title: beforeContainer.title,
+            description: beforeContainer.description,
+            containerType: beforeContainer.containerType,
+            color: beforeContainer.color,
+            positionIndex: beforeContainer.positionIndex,
+            metadata: beforeContainer.metadata,
+          });
+          await refresh();
+        },
+        redo: async () => {
+          await api.updateContainer({
+            id: latestId(beforeContainer.id),
+            parentContainerId: latestId(afterContainer.parentContainerId),
+            title: afterContainer.title,
+            description: afterContainer.description,
+            containerType: afterContainer.containerType,
+            color: afterContainer.color,
+            positionIndex: afterContainer.positionIndex,
+            metadata: afterContainer.metadata,
+          });
+          await refresh();
+        },
+      });
+      await refresh();
       autosaveRetryRef.current = null;
       scheduleAutosaveStatus();
-      resetContainerDraft();
+      return true;
     } catch (error) {
-      autosaveRetryRef.current = () => upsertContainer();
+      autosaveRetryRef.current = async () => {
+        await saveStep();
+      };
       setSaveState("error");
       setNotice({ kind: "error", message: normalizeError(error) });
+      return false;
     } finally {
       setBusy(false);
+    }
+  };
+
+  /** Like saveStep, for the connection form. */
+  const saveConnection = async (): Promise<boolean> => {
+    if (!selectedConnection || !connectionIsDirty) {
+      return true;
+    }
+    const before = selectedConnection;
+    const problem = getConnectionValidationError(
+      before.fromContainerId,
+      before.toContainerId,
+      connectionDraft.controlFlowType,
+      before.id,
+    );
+    if (problem) {
+      setNotice({ kind: "error", message: problem });
+      return false;
+    }
+    const store = async (values: Pick<FlowConnection, "controlFlowType" | "label">) => {
+      await api.updateConnection({
+        id: latestId(before.id),
+        fromContainerId: latestId(before.fromContainerId),
+        toContainerId: latestId(before.toContainerId),
+        controlFlowType: values.controlFlowType,
+        label: values.label ?? "",
+      });
+      await refresh();
+    };
+    const after = { controlFlowType: connectionDraft.controlFlowType, label: connectionDraft.label.trim() };
+    try {
+      setBusy(true);
+      await store(after);
+      pushHistoryCommand({ label: "Update connection", undo: () => store(before), redo: () => store(after) });
+      autosaveRetryRef.current = null;
+      scheduleAutosaveStatus();
+      return true;
+    } catch (error) {
+      autosaveRetryRef.current = async () => {
+        await saveConnection();
+      };
+      setSaveState("error");
+      setNotice({ kind: "error", message: normalizeError(error) });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveOpenForm = async () => (await saveStep()) && (await saveConnection());
+
+  /** Saves what was typed in the open form before moving on to something else. */
+  const leaveStep = async (next: () => void) => {
+    if (await saveOpenForm()) {
+      setNewStepId(null);
+      next();
     }
   };
 
@@ -2310,7 +1780,7 @@ export default function App() {
         ((targetContainer.metadata?.system as string | undefined) === "start" || targetContainer.title.toUpperCase() === "START"),
     );
     if (isTargetStartContainer) {
-      setNotice({ kind: "error", message: "START container is fixed and cannot be deleted." });
+      setNotice({ kind: "error", message: "START is fixed and cannot be deleted." });
       return;
     }
     try {
@@ -2328,34 +1798,35 @@ export default function App() {
           (comment.targetType === "container" && comment.targetId === targetContainerId) ||
           (comment.targetType === "connection" && relatedConnectionIdSet.has(comment.targetId)),
       );
-      let currentContainerId = containerBeforeDelete.id;
-      await api.deleteContainer(currentContainerId);
+      await api.deleteContainer(containerBeforeDelete.id);
       pushHistoryCommand({
-        label: "Delete container",
+        label: "Delete step",
         undo: async () => {
           const restored = (await api.createContainer({
             workflowId: containerBeforeDelete.workflowId,
-            parentContainerId: containerBeforeDelete.parentContainerId,
+            parentContainerId: latestId(containerBeforeDelete.parentContainerId),
             title: containerBeforeDelete.title,
             description: containerBeforeDelete.description,
             containerType: containerBeforeDelete.containerType,
             color: containerBeforeDelete.color,
             positionIndex: containerBeforeDelete.positionIndex,
             metadata: containerBeforeDelete.metadata,
+            x: containerBeforeDelete.x,
+            y: containerBeforeDelete.y,
           })) as FlowContainer;
-          currentContainerId = restored.id;
+          replaceId(containerBeforeDelete.id, restored.id);
           const containerIdMap = new Map<string, string>([[containerBeforeDelete.id, restored.id]]);
           const connectionIdMap = new Map<string, string>();
           for (const connection of relatedConnections) {
             const recreated = await api.createConnection({
               workflowId: connection.workflowId,
-              fromContainerId:
-                connection.fromContainerId === containerBeforeDelete.id ? restored.id : connection.fromContainerId,
-              toContainerId: connection.toContainerId === containerBeforeDelete.id ? restored.id : connection.toContainerId,
+              fromContainerId: latestId(connection.fromContainerId),
+              toContainerId: latestId(connection.toContainerId),
               controlFlowType: connection.controlFlowType,
               label: connection.label ?? "",
             });
             connectionIdMap.set(connection.id, recreated.id);
+            replaceId(connection.id, recreated.id);
           }
           if (relatedComments.length > 0) {
             await restoreCommentsWithMaps(relatedComments, containerIdMap, connectionIdMap);
@@ -2363,11 +1834,11 @@ export default function App() {
           await refresh();
         },
         redo: async () => {
-          await api.deleteContainer(currentContainerId);
+          await api.deleteContainer(latestId(containerBeforeDelete.id));
           await refresh();
         },
       });
-      await refresh("Container deleted. Use Undo to restore it.");
+      await refresh("Step deleted. Use Undo to restore it.");
       autosaveRetryRef.current = null;
       scheduleAutosaveStatus();
       resetContainerDraft();
@@ -2390,26 +1861,25 @@ export default function App() {
       const relatedComments = commentsInWorkflow.filter(
         (comment) => comment.targetType === "connection" && comment.targetId === connectionBeforeDelete.id,
       );
-      let currentConnectionId = connectionBeforeDelete.id;
-      await api.deleteConnection(currentConnectionId);
+      await api.deleteConnection(connectionBeforeDelete.id);
       pushHistoryCommand({
         label: "Delete connection",
         undo: async () => {
           const recreated = (await api.createConnection({
             workflowId: connectionBeforeDelete.workflowId,
-            fromContainerId: connectionBeforeDelete.fromContainerId,
-            toContainerId: connectionBeforeDelete.toContainerId,
+            fromContainerId: latestId(connectionBeforeDelete.fromContainerId),
+            toContainerId: latestId(connectionBeforeDelete.toContainerId),
             controlFlowType: connectionBeforeDelete.controlFlowType,
             label: connectionBeforeDelete.label ?? "",
           })) as FlowConnection;
-          currentConnectionId = recreated.id;
+          replaceId(connectionBeforeDelete.id, recreated.id);
           if (relatedComments.length > 0) {
             await restoreCommentsWithMaps(relatedComments, new Map(), new Map([[connectionBeforeDelete.id, recreated.id]]));
           }
           await refresh();
         },
         redo: async () => {
-          await api.deleteConnection(currentConnectionId);
+          await api.deleteConnection(latestId(connectionBeforeDelete.id));
           await refresh();
         },
       });
@@ -2425,18 +1895,49 @@ export default function App() {
     }
   };
 
-  const runWorkflowExport = async () => {
-    if (!selectedWorkflowId) {
+  /** Puts a map back exactly as it was, with the same steps and connections. */
+  const restoreMap = async (projectId: string, workflowId: string, content: string) => {
+    await api.importWorkflowJson(projectId, content, workflowId);
+    const { containers, connections } = JSON.parse(content) as { containers: { id: string }[]; connections: { id: string }[] };
+    [...containers, ...connections].forEach(({ id }) => replacedIdsRef.current.delete(id));
+    setMapUpdate(null);
+    await refresh();
+  };
+
+  /** Changes the open map to an incoming version and lists what changed. Steps keep their place, and Undo brings the old map back. */
+  const updateMap = async (incoming: FunctionMap, label: string, title: string) => {
+    if (!appMap || !selectedProjectId) {
       return;
     }
-    if (!enforceStrictValidationGate("workflow export", "workflow")) {
-      return;
+    const projectId = selectedProjectId;
+    const workflowId = selectedWorkflowId;
+    const { json, changes, rearranged } = prepareUpdate(appMap, incoming, { type: typeName });
+    const before = await api.exportWorkflowJson(workflowId);
+    await api.importWorkflowJson(projectId, json, workflowId);
+    if (changes.length > 0) {
+      const after = await api.exportWorkflowJson(workflowId);
+      pushHistoryCommand({
+        label,
+        undo: () => restoreMap(projectId, workflowId, before),
+        redo: () => restoreMap(projectId, workflowId, after),
+      });
     }
+    if (changes.length > 0) {
+      // Before the refresh, so a newly arranged map is fitted into the space next to the list.
+      selectStep("");
+      setMapUpdate({ title, changes });
+    }
+    if (rearranged) {
+      fitWhenReadyRef.current = workflowId;
+    }
+    await refresh(undefined, { preferredProjectId: projectId, preferredWorkflowId: workflowId });
+  };
+
+  const applyAiAnswer = async (map: FunctionMap) => {
     try {
       setBusy(true);
-      const json = await api.exportWorkflowJson(selectedWorkflowId);
-      setExportText(json);
-      setNotice({ kind: "info", message: "Workflow JSON export ready." });
+      await updateMap(map, "Change with AI", "Changed with AI");
+      setAiDialog(null);
     } catch (error) {
       setNotice({ kind: "error", message: normalizeError(error) });
     } finally {
@@ -2445,23 +1946,37 @@ export default function App() {
   };
 
   const runImport = async () => {
-    if (!selectedProjectId || !importText.trim()) {
+    if (!selectedProjectId || !importCheck?.ok) {
       return;
     }
-    if (!enforceStrictValidationGate("workflow import", "project")) {
-      return;
-    }
+    const projectId = selectedProjectId;
+    const map = importCheck.map;
+    const replaces = replaceOnImport && selectedWorkflow != null;
+    const path = linkOnImport ? importPath : null;
     try {
-      JSON.parse(importText);
-    } catch (error) {
-      setNotice({ kind: "error", message: `Invalid JSON: ${normalizeError(error)}` });
-      return;
-    }
-    try {
+      const other = path && linkedMapName(path, replaces ? selectedWorkflowId : null);
+      if (other) {
+        throw new Error(`This file is already linked to the map "${other}".`);
+      }
       setBusy(true);
-      const result = await api.importWorkflowJson(selectedProjectId, importText);
-      setSelectedWorkflowId(result.workflow.id);
-      await refresh(`Imported workflow (${result.importedContainerCount} containers, ${result.importedConnectionCount} connections).`);
+      let workflowId = selectedWorkflowId;
+      if (replaces) {
+        await updateMap(map, "Replace map", "Replaced map");
+      } else {
+        workflowId = (await api.importWorkflowJson(projectId, prepareNewMap(map), null)).workflow.id;
+        setMapTrail([]);
+      }
+      if (path) {
+        await api.setWorkflowFile(workflowId, path, canonicalMap(map));
+      }
+      fitWhenReadyRef.current = workflowId;
+      closeImport();
+      // Selecting it together with its data keeps a second START from being added.
+      await refresh(
+        `${replaces ? "Replaced the map with" : "Imported"} "${map.name}" (${map.containers.length} steps, ${map.connections.length} connections).`,
+        { preferredProjectId: projectId, preferredWorkflowId: workflowId },
+      );
+      scheduleAutosaveStatus();
     } catch (error) {
       setNotice({ kind: "error", message: normalizeError(error) });
     } finally {
@@ -2469,11 +1984,296 @@ export default function App() {
     }
   };
 
-  const runReuse = async () => {
-    if (!selectedProjectId || !reuseSourceProjectId || !reuseSourceWorkflowId) {
+  const closeImport = () => {
+    setTransferDialog(null);
+    setImportText("");
+    setImportPath(null);
+    setLinkOnImport(false);
+    setReplaceOnImport(false);
+  };
+
+  /** Lets the user pick a map file and reads it. Gives nothing when they cancel or it can't be read. */
+  const openMapFile = async (): Promise<{ path: string; text: string } | null> => {
+    try {
+      const path = await api.chooseMapFile();
+      const file = path ? await api.readMapFile(path) : null;
+      return path && file ? { path, text: file.text } : null;
+    } catch (error) {
+      setNotice({ kind: "error", message: normalizeError(error) });
+      return null;
+    }
+  };
+
+  const fileNameForMap = () => `${(selectedWorkflow?.name ?? "map").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "") || "map"}.flow.json`;
+  const linkedMapName = (path: string, exceptId: string | null) => {
+    const file = snapshot.workflowFiles.find((item) => item.workflowId !== exceptId && sameName(item.path, path));
+    return file && snapshot.workflows.find((workflow) => workflow.id === file.workflowId)?.name;
+  };
+
+  const saveMapFile = async () => {
+    try {
+      const path = await api.chooseMapFile(fileNameForMap());
+      if (path && appMap) {
+        await api.writeMapFile(path, exportText);
+        setTransferDialog(null);
+        setNotice({ kind: "info", message: `Saved as ${fileNameOf(path)}.` });
+      }
+    } catch (error) {
+      setNotice({ kind: "error", message: normalizeError(error) });
+    }
+  };
+
+  const rememberSynced = async (workflowId: string, path: string, synced: string) => {
+    await api.setWorkflowFile(workflowId, path, synced);
+    setSnapshot((old) => ({
+      ...old,
+      workflowFiles: [...old.workflowFiles.filter((file) => file.workflowId !== workflowId), { workflowId, path, synced }],
+    }));
+  };
+
+  /** Links the open map to a file that exists. Asks which version counts when they differ. */
+  const chooseLinkedFile = async (): Promise<LinkResult> => {
+    const file = await openMapFile();
+    if (!file || !appMap) {
+      return { kind: "cancelled" };
+    }
+    const other = linkedMapName(file.path, selectedWorkflowId);
+    if (other) {
+      return { kind: "problems", problems: [`This file is already linked to the map "${other}".`] };
+    }
+    const result = parseFunctionMap(file.text);
+    if (!result.ok) {
+      return { kind: "problems", problems: result.problems };
+    }
+    const { changes } = prepareUpdate(appMap, result.map, { type: typeName });
+    if (changes.length > 0) {
+      return { kind: "different", path: file.path, map: result.map, changes };
+    }
+    await linkFile(file.path, result.map, "file");
+    return { kind: "linked" };
+  };
+
+  const createLinkedFile = async (): Promise<LinkResult> => {
+    try {
+      const path = await api.chooseMapFile(fileNameForMap());
+      if (!path || !appMap) {
+        return { kind: "cancelled" };
+      }
+      const other = linkedMapName(path, selectedWorkflowId);
+      if (other) {
+        return { kind: "problems", problems: [`This file is already linked to the map "${other}".`] };
+      }
+      const map = toFunctionMap(appMap);
+      await api.writeMapFile(path, writeFunctionMap(map));
+      await rememberSynced(selectedWorkflowId, path, canonicalMap(map));
+      return { kind: "linked" };
+    } catch (error) {
+      setNotice({ kind: "error", message: normalizeError(error) });
+      return { kind: "cancelled" };
+    }
+  };
+
+  const linkFile = async (path: string, map: FunctionMap, use: "file" | "map") => {
+    try {
+      setBusy(true);
+      if (use === "file") {
+        await updateMap(map, "Use linked file", `From ${fileNameOf(path)}`);
+      }
+      // Agreeing on the file's version makes a different map the newer one, so it is written to the file next.
+      await rememberSynced(selectedWorkflowId, path, canonicalMap(map));
+    } catch (error) {
+      setNotice({ kind: "error", message: normalizeError(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const unlinkFile = async () => {
+    try {
+      await api.setWorkflowFile(selectedWorkflowId, null);
+      await refresh("The map and the file are no longer linked. Both stay as they are.");
+    } catch (error) {
+      setNotice({ kind: "error", message: normalizeError(error) });
+    }
+  };
+
+  /** Looks once whether the linked file or the map has changed, and brings the other one up to date. */
+  const syncLinkedFile = async () => {
+    if (!linkedFile || !appMap || busyRef.current || historyBusyRef.current || nodeDragRef.current) {
       return;
     }
-    if (!enforceStrictValidationGate("workflow reuse", "project")) {
+    const { path, synced, workflowId } = linkedFile;
+    let started = false;
+    try {
+      const known = linkedFileRef.current;
+      const fresh = await api.readMapFile(path, known?.stamp ?? null);
+      const file = fresh ? { ...fresh, map: parseFunctionMap(fresh.text), seen: 0 } : known;
+      if (!file) {
+        return;
+      }
+      linkedFileRef.current = file;
+      file.seen += 1;
+      if (!file.map.ok) {
+        // The first time it may only be half written.
+        if (file.seen > 1) {
+          setFileState({ kind: "problems", problems: file.map.problems });
+        }
+        return;
+      }
+      const fileMap = file.map.map;
+      const fileText = canonicalMap(fileMap);
+      const myMap = toFunctionMap(appMap);
+      const myText = canonicalMap(myMap);
+      const next = syncStep(fileText, myText, synced);
+      if (next === "nothing") {
+        setFileState((old) => (old.kind === "ok" ? old : { kind: "ok" }));
+        return;
+      }
+      if (next === "remember") {
+        await rememberSynced(workflowId, path, fileText);
+        return;
+      }
+      if (next !== "write" && (stepIsDirty || connectionIsDirty)) {
+        setFileState({ kind: "waiting" });
+        return;
+      }
+      // The same difference twice in a row means the last try did not help, so stop instead of repeating it forever.
+      const attempt = JSON.stringify([next, fileText, myText, synced]);
+      if (attempt === lastSyncRef.current) {
+        setFileState({ kind: "error", message: "The map and the file could not be brought together. Stop linking and link the file again." });
+        return;
+      }
+      if (busyRef.current) {
+        return;
+      }
+      started = true;
+      setBusy(true);
+      if (next === "write") {
+        const text = writeFunctionMap(myMap, { previous: file.text });
+        const written = parseFunctionMap(text);
+        if (!written.ok) {
+          setFileState({ kind: "problems", problems: written.problems });
+          return;
+        }
+        const stamp = await api.writeMapFile(path, text, file.stamp);
+        if (!stamp) {
+          return; // Changed in the meantime: read it first.
+        }
+        lastSyncRef.current = attempt;
+        linkedFileRef.current = { text, stamp, map: written, seen: 1 };
+        await rememberSynced(workflowId, path, myText);
+      } else {
+        lastSyncRef.current = attempt;
+        const incoming = next === "merge" ? mergeMaps(synced, myMap, fileMap) : fileMap;
+        await updateMap(incoming, `Change from ${fileNameOf(path)}`, `Changed in ${fileNameOf(path)}`);
+        await rememberSynced(workflowId, path, fileText);
+      }
+      setFileState({ kind: "ok" });
+    } catch (error) {
+      linkedFileRef.current = null;
+      setFileState({ kind: "error", message: normalizeError(error) });
+    } finally {
+      if (started) {
+        setBusy(false);
+      }
+    }
+  };
+  const syncLinkedFileRef = useRef(syncLinkedFile);
+  syncLinkedFileRef.current = syncLinkedFile;
+  useEffect(() => {
+    setFileState({ kind: "ok" });
+    linkedFileRef.current = null;
+    lastSyncRef.current = "";
+    if (!linkedFile || view !== "editor") {
+      return;
+    }
+    let timer: number | undefined;
+    let stopped = false;
+    const look = async () => {
+      await syncLinkedFileRef.current();
+      if (!stopped) {
+        timer = window.setTimeout(look, 1000);
+      }
+    };
+    void look();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [linkedFile?.workflowId, linkedFile?.path, view]);
+
+  const copyChangeRequest = async (request: string, withProblems: boolean) => {
+    if (!appMap) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(
+        buildChangeRequest({
+          json: writeFunctionMap(toFunctionMap(appMap)),
+          request,
+          problems: withProblems ? findings.map((finding) => finding.message) : [],
+          filePath: linkedFile?.path,
+        }),
+      );
+      setNotice({ kind: "info", message: "Copied. Paste it into your AI." });
+    } catch (error) {
+      setNotice({ kind: "error", message: `Could not copy: ${normalizeError(error)}` });
+    }
+  };
+
+  const changesOf = useCallback(
+    (map: FunctionMap) => (appMap ? prepareUpdate(appMap, map, { type: typeName }).changes : []),
+    [selectedWorkflow, containersInWorkflow, connectionsInWorkflow, mergeNodesInWorkflow],
+  );
+
+  const showFinding = (finding: Finding) => {
+    setCheckOpen(true);
+    setMapUpdate(null);
+    void leaveStep(() => (finding.connectionId ? selectConnection(finding.connectionId) : selectStep(finding.stepId ?? "")));
+  };
+
+  const showChange = (change: MapChange) => {
+    const connectionId = mapMarks.connections.get(change);
+    const stepId = change.stepId && (mapMarks.idOf.get(change.stepId) ?? change.stepId);
+    void leaveStep(() => (connectionId ? selectConnection(connectionId) : selectStep(stepId ?? "")));
+  };
+
+  /** Opens the map a step is linked to, or offers to create it. */
+  const openLinkedMap = (containerId: string) => {
+    const name = openedMapOf(containerById.get(containerId) ?? {});
+    const target = workflowsInProject.find((workflow) => sameName(workflow.name, name) && workflow.id !== selectedWorkflowId);
+    void leaveStep(() => {
+      if (target) {
+        selectStep("");
+        setMapTrail((old) => [...old, selectedWorkflowId]);
+        setSelectedWorkflowId(target.id);
+      } else {
+        setWorkflowCreateModal({ name, description: "", fromStep: true });
+      }
+    });
+  };
+  const previousMap = snapshot.workflows.find((workflow) => workflow.id === mapTrail[mapTrail.length - 1]) ?? null;
+
+  const copyAiInstructions = async () => {
+    try {
+      await navigator.clipboard.writeText(AI_INSTRUCTIONS);
+      setNotice({ kind: "info", message: "AI instructions copied. Paste them into your AI and add what you want mapped." });
+    } catch (error) {
+      setNotice({ kind: "error", message: `Could not copy: ${normalizeError(error)}` });
+    }
+  };
+
+  const copyExport = async () => {
+    try {
+      await navigator.clipboard.writeText(exportText);
+      setNotice({ kind: "info", message: "JSON copied." });
+    } catch (error) {
+      setNotice({ kind: "error", message: `Could not copy: ${normalizeError(error)}` });
+    }
+  };
+
+  const runReuse = async () => {
+    if (!selectedProjectId || !reuseSourceProjectId || !reuseSourceWorkflowId) {
       return;
     }
     try {
@@ -2486,7 +2286,7 @@ export default function App() {
         notes: reuseNotes,
       });
       setSelectedWorkflowId(workflow.id);
-      await refresh("Workflow imported from existing project.");
+      await refresh("Map imported from existing project.");
     } catch (error) {
       setNotice({ kind: "error", message: normalizeError(error) });
     } finally {
@@ -2501,11 +2301,11 @@ export default function App() {
         ((targetContainer.metadata?.system as string | undefined) === "start" || targetContainer.title.toUpperCase() === "START"),
     );
     if (!selectedWorkflowId || !targetContainer) {
-      setNotice({ kind: "error", message: "Select a container first." });
+      setNotice({ kind: "error", message: "Select a step first." });
       return;
     }
     if (isTargetStartContainer) {
-      setNotice({ kind: "error", message: "START container is fixed and cannot be duplicated." });
+      setNotice({ kind: "error", message: "START is fixed and cannot be duplicated." });
       return;
     }
     try {
@@ -2519,30 +2319,36 @@ export default function App() {
       while (siblingIndices.has(nextPositionIndex)) {
         nextPositionIndex += 1;
       }
+      const { key: _key, ...metadata } = targetContainer.metadata ?? {};
       const createInput: ContainerInput = {
         workflowId: selectedWorkflowId,
         parentContainerId: targetContainer.parentContainerId,
-        title: `${targetContainer.title} Copy`,
+        title: `${targetContainer.title} copy`,
         description: targetContainer.description,
         containerType: targetContainer.containerType,
         color: targetContainer.color,
         positionIndex: nextPositionIndex,
-        metadata: { ...(targetContainer.metadata ?? {}), duplicatedFrom: targetContainer.id },
+        metadata: { ...metadata, duplicatedFrom: targetContainer.id },
+        ...findFreeSpot(),
       };
-      let currentContainerId = ((await api.createContainer(createInput)) as FlowContainer).id;
+      const createdId = ((await api.createContainer(createInput)) as FlowContainer).id;
       pushHistoryCommand({
-        label: "Duplicate container",
+        label: "Duplicate step",
         undo: async () => {
-          await api.deleteContainer(currentContainerId);
+          await api.deleteContainer(latestId(createdId));
           await refresh();
         },
         redo: async () => {
-          const recreated = (await api.createContainer(createInput)) as FlowContainer;
-          currentContainerId = recreated.id;
+          const recreated = (await api.createContainer({
+            ...createInput,
+            parentContainerId: latestId(createInput.parentContainerId),
+          })) as FlowContainer;
+          replaceId(createdId, recreated.id);
           await refresh();
         },
       });
-      await refresh("Container duplicated.");
+      await refresh();
+      selectStep(createdId);
       autosaveRetryRef.current = null;
       scheduleAutosaveStatus();
     } catch (error) {
@@ -2556,7 +2362,7 @@ export default function App() {
 
   const saveContainerTemplate = async () => {
     if (!selectedContainer || isStartContainerSelected) {
-      setNotice({ kind: "error", message: "Choose a non-START container first." });
+      setNotice({ kind: "error", message: "Choose a non-START first." });
       return;
     }
     const normalizedTemplateName = templateName.trim() || selectedContainer.title.trim();
@@ -2589,7 +2395,7 @@ export default function App() {
 
   const insertContainerTemplate = async (templateId: string) => {
     if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
+      setNotice({ kind: "error", message: "Choose a map first." });
       return;
     }
     const template = containerTemplates.find((item) => item.id === templateId);
@@ -2599,15 +2405,15 @@ export default function App() {
     }
     try {
       setBusy(true);
-      let currentContainerId = (await api.insertContainerTemplate({
+      const createdId = (await api.insertContainerTemplate({
         workflowId: selectedWorkflowId,
         templateId,
         parentContainerId: null,
       })).id;
       pushHistoryCommand({
-        label: "Insert container template",
+        label: "Insert step template",
         undo: async () => {
-          await api.deleteContainer(currentContainerId);
+          await api.deleteContainer(latestId(createdId));
           await refresh();
         },
         redo: async () => {
@@ -2616,7 +2422,7 @@ export default function App() {
             templateId,
             parentContainerId: null,
           })) as FlowContainer;
-          currentContainerId = recreated.id;
+          replaceId(createdId, recreated.id);
           await refresh();
         },
       });
@@ -2652,44 +2458,99 @@ export default function App() {
     if (suppressNodeClickRef.current) {
       return;
     }
-    setSelectedContainerId(containerId);
-  };
-
-  const PALETTE_COLOR_BY_TYPE: Record<ContainerType, ContainerColor> = {
-    step: "blue",
-    decision: "yellow",
-    group: "gray",
-    input: "green",
-    output: "purple",
-    external: "orange",
-    split: "yellow",
-    combine: "purple",
-    if_else: "yellow",
-    multi_split: "orange",
-    end: "red",
-  };
-
-  const createNodeAtPosition = async (containerType: ContainerType, clientX: number, clientY: number) => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
+    if (connectFromId && connectFromId !== containerId) {
+      void connectTo(connectFromId, containerId);
       return;
     }
-    const coords = getStageCoordinates(clientX, clientY);
-    const x = coords ? Math.max(0, Math.round(coords.x - NODE_WIDTH / 2)) : CANVAS_PADDING;
-    const y = coords ? Math.max(0, Math.round(coords.y - NODE_HEIGHT / 2)) : CANVAS_PADDING;
+    if (containerId !== selectedContainerId) {
+      void leaveStep(() => selectStep(containerId));
+    }
+  };
+
+  const startConnect = (containerId = selectedContainerId) => {
+    if (!containerId) {
+      setNotice({ kind: "info", message: "Click the step you want to connect from first." });
+      return;
+    }
+    void leaveStep(() => setConnectFromId(containerId));
+  };
+
+  const connectTo = async (fromContainerId: string, toContainerId: string) => {
+    const from = containerById.get(fromContainerId);
+    const usedLabels = connectionsInWorkflow
+      .filter((connection) => connection.fromContainerId === fromContainerId)
+      .map((connection) => resolveOutputPortFromLabel(connection.label, from?.containerType));
+    const label = from?.containerType === "if_else" ? (usedLabels.includes("true") ? "else" : "if") : "";
+    if (!(await saveOpenForm())) {
+      return;
+    }
+    const createdId = await createConnectionWithValidation(
+      { fromContainerId, toContainerId, controlFlowType: usualConnectionType(from), label },
+      "Steps connected.",
+    );
+    if (createdId) {
+      setConnectFromId(null);
+      selectConnection(createdId);
+    }
+  };
+
+  /** Puts the new step next to the chosen one, or in the middle of what is on screen, where nothing is in the way. */
+  const findFreeSpot = () => {
+    const area = visibleCanvasArea();
+    const scale = zoomPercent / 100;
+    const selected = positionedNodeById.get(selectedContainerId);
+    const spot = selected
+      ? besideStep(selected, positionedNodes)
+      : {
+          x: Math.max(CANVAS_PADDING, (area.width / 2 - canvasPan.x) / scale - NODE_WIDTH / 2),
+          y: Math.max(CANVAS_PADDING, (area.height / 2 - canvasPan.y) / scale - NODE_HEIGHT / 2),
+        };
+    const isTaken = () =>
+      positionedNodes.find(
+        (node) =>
+          Math.abs(node.x - spot.x) < NODE_WIDTH + 16 &&
+          spot.y < node.y + estimateNodeHeight(node.container) + 16 &&
+          node.y < spot.y + NODE_HEIGHT + 16,
+      );
+    for (let blocker = isTaken(); blocker; blocker = isTaken()) {
+      spot.y = blocker.y + estimateNodeHeight(blocker.container) + mapSizes.spacing.row;
+    }
+    return { x: Math.round(spot.x), y: Math.round(spot.y) };
+  };
+
+  const addStep = async (containerType: ContainerType) => {
+    if (!selectedWorkflowId) {
+      setNotice({ kind: "error", message: "Create a map first." });
+      return;
+    }
+    if (!(await saveOpenForm())) {
+      return;
+    }
+    const createInput: ContainerInput = {
+      workflowId: selectedWorkflowId,
+      parentContainerId: null,
+      title: `New ${FLOW_NODE_LABELS[containerType].toLowerCase()}`,
+      containerType,
+      color: COLOR_BY_TYPE[containerType],
+      ...findFreeSpot(),
+    };
     try {
       setBusy(true);
-      const created = await api.createContainer({
-        workflowId: selectedWorkflowId,
-        parentContainerId: null,
-        title: `New ${FLOW_NODE_LABELS[containerType]}`,
-        containerType,
-        color: PALETTE_COLOR_BY_TYPE[containerType],
-        x,
-        y,
+      const createdId = (await api.createContainer(createInput)).id;
+      pushHistoryCommand({
+        label: "Add step",
+        undo: async () => {
+          await api.deleteContainer(latestId(createdId));
+          await refresh();
+        },
+        redo: async () => {
+          replaceId(createdId, (await api.createContainer(createInput)).id);
+          await refresh();
+        },
       });
-      setSelectedContainerId(created.id);
-      await refresh("Container added.");
+      await refresh();
+      setNewStepId(createdId);
+      selectStep(createdId);
     } catch (error) {
       setNotice({ kind: "error", message: normalizeError(error) });
     } finally {
@@ -2697,7 +2558,26 @@ export default function App() {
     }
   };
 
-  const autoArrangeCanvas = async () => {
+  const moveSteps = async (positions: { id: string; x: number; y: number }[]) => {
+    for (const position of positions) {
+      await api.setContainerPosition(latestId(position.id), position.x, position.y);
+    }
+    await refresh();
+  };
+
+  const changeSettings = (next: Settings) => {
+    if (next.uiScale !== settings.uiScale && view === "editor") {
+      const fitAgain = () => {
+        fitWhenReadyRef.current = selectedWorkflowId;
+        setScaleChanges((old) => old + 1);
+      };
+      window.addEventListener("resize", fitAgain, { once: true });
+    }
+    void applySettings(next).catch((error) => setNotice({ kind: "error", message: normalizeError(error) }));
+    setSettings(next);
+  };
+
+  const autoArrangeCanvas = async (quiet = false) => {
     if (!selectedWorkflowId) {
       return;
     }
@@ -2705,66 +2585,31 @@ export default function App() {
     if (containers.length === 0) {
       return;
     }
-    const outgoing = new Map<string, string[]>();
-    const incoming = new Map<string, number>();
-    for (const connection of connectionsInWorkflow) {
-      const list = outgoing.get(connection.fromContainerId) ?? [];
-      list.push(connection.toContainerId);
-      outgoing.set(connection.fromContainerId, list);
-      incoming.set(connection.toContainerId, (incoming.get(connection.toContainerId) ?? 0) + 1);
-    }
-    const levelMap = new Map<string, number>();
-    const queue: string[] = [];
-    if (startContainerId) {
-      levelMap.set(startContainerId, 0);
-      queue.push(startContainerId);
-    }
-    for (const container of containers) {
-      if ((incoming.get(container.id) ?? 0) === 0 && !levelMap.has(container.id)) {
-        levelMap.set(container.id, 0);
-        queue.push(container.id);
-      }
-    }
-    while (queue.length > 0) {
-      const current = queue.shift();
-      if (!current) {
-        continue;
-      }
-      const currentLevel = levelMap.get(current) ?? 0;
-      for (const nextId of outgoing.get(current) ?? []) {
-        const nextLevel = currentLevel + 1;
-        const existing = levelMap.get(nextId);
-        if (existing == null || nextLevel < existing) {
-          levelMap.set(nextId, nextLevel);
-          queue.push(nextId);
-        }
-      }
-    }
-    let fallbackLevel = Math.max(...Array.from(levelMap.values()), -1) + 1;
-    for (const container of containers) {
-      if (!levelMap.has(container.id)) {
-        levelMap.set(container.id, fallbackLevel);
-        fallbackLevel += 1;
-      }
-    }
-    const indexByLevel = new Map<number, number>();
-    const positions: { id: string; x: number; y: number }[] = [];
-    for (const container of [...containers].sort((a, b) => a.positionIndex - b.positionIndex)) {
-      const level = levelMap.get(container.id) ?? 0;
-      const indexInLevel = indexByLevel.get(level) ?? 0;
-      indexByLevel.set(level, indexInLevel + 1);
-      positions.push({
-        id: container.id,
-        x: CANVAS_PADDING + level * (NODE_WIDTH + CANVAS_COL_GAP),
-        y: CANVAS_PADDING + indexInLevel * (NODE_HEIGHT + CANVAS_ROW_GAP),
-      });
-    }
+    const heightOnScreen = (container: FlowContainer) =>
+      nodeRefs.current[container.id]?.querySelector<HTMLElement>(".node-card")?.offsetHeight ?? estimateNodeHeight(container);
+    const arranged = layoutFlow(
+      [...containers]
+        .sort((a, b) => a.positionIndex - b.positionIndex)
+        .map((container) => ({ id: container.id, height: heightOnScreen(container) })),
+      connectionsInWorkflow.map(toLayoutEdge),
+      startContainerId ?? undefined,
+    );
+    const positions = Array.from(arranged, ([id, position]) => ({ id, ...position }));
+    const oldPositions = positions.flatMap(({ id }) => {
+      const node = positionedNodeById.get(id);
+      return node ? [{ id, x: Math.round(node.x), y: Math.round(node.y) }] : [];
+    });
     try {
       setBusy(true);
-      for (const position of positions) {
-        await api.setContainerPosition(position.id, position.x, position.y);
+      await moveSteps(positions);
+      pushHistoryCommand({
+        label: "Arrange steps",
+        undo: () => moveSteps(oldPositions),
+        redo: () => moveSteps(positions),
+      });
+      if (!quiet) {
+        setNotice({ kind: "info", message: "Steps arranged." });
       }
-      await refresh("Canvas auto-arranged.");
     } catch (error) {
       setNotice({ kind: "error", message: normalizeError(error) });
     } finally {
@@ -2790,6 +2635,18 @@ export default function App() {
       moved: false,
     };
 
+    const straightLineHeights = connectionsInWorkflow.flatMap((connection) => {
+      const isSource = connection.fromContainerId === containerId;
+      if (isSource === (connection.toContainerId === containerId)) {
+        return []; // another step's line, or a loop to itself
+      }
+      const otherId = isSource ? connection.toContainerId : connection.fromContainerId;
+      const outputPort = resolveOutputPortFromLabel(connection.label, containerById.get(connection.fromContainerId)?.containerType);
+      const own = getNodeAnchorPosition(containerId, isSource ? "output" : "input", outputPort);
+      const other = getNodeAnchorPosition(otherId, isSource ? "input" : "output", outputPort);
+      return own && other ? [origin.y + other.y - own.y] : [];
+    });
+
     const handleMove = (event: PointerEvent) => {
       const drag = nodeDragRef.current;
       if (!drag) {
@@ -2800,7 +2657,12 @@ export default function App() {
       }
       drag.moved = true;
       const x = Math.max(0, drag.originX + (event.clientX - drag.startClientX) / zoomScale);
-      const y = Math.max(0, drag.originY + (event.clientY - drag.startClientY) / zoomScale);
+      const mouseY = drag.originY + (event.clientY - drag.startClientY) / zoomScale;
+      const nearest = straightLineHeights.reduce(
+        (best, height) => (Math.abs(height - mouseY) < Math.abs(best - mouseY) ? height : best),
+        Number.POSITIVE_INFINITY,
+      );
+      const y = Math.max(0, Math.abs(nearest - mouseY) <= SNAP_DISTANCE / zoomScale ? nearest : mouseY);
       drag.currentX = x;
       drag.currentY = y;
       setNodePositionOverrides((prev) => ({ ...prev, [drag.id]: { x, y } }));
@@ -2820,8 +2682,10 @@ export default function App() {
       }, 0);
       void (async () => {
         try {
-          await api.setContainerPosition(drag.id, Math.round(drag.currentX), Math.round(drag.currentY));
-          await refresh();
+          const from = [{ id: drag.id, x: Math.round(drag.originX), y: Math.round(drag.originY) }];
+          const to = [{ id: drag.id, x: Math.round(drag.currentX), y: Math.round(drag.currentY) }];
+          await moveSteps(to);
+          pushHistoryCommand({ label: "Move step", undo: () => moveSteps(from), redo: () => moveSteps(to) });
         } catch (error) {
           setNotice({ kind: "error", message: normalizeError(error) });
         } finally {
@@ -2860,39 +2724,33 @@ export default function App() {
     });
   };
 
+  /** Over a step the line snaps to its connection point; everywhere else it follows the mouse. */
   const updateConnectionDrag = (clientX: number, clientY: number, targetContainerId: string | null) => {
-    const pointer = getStageCoordinates(clientX, clientY);
-    if (!pointer) {
+    const end = targetContainerId ? getNodeAnchorPosition(targetContainerId, "input") : getStageCoordinates(clientX, clientY);
+    if (!end) {
       return;
     }
-    setConnectionDragPreview((previous) =>
-      previous
-        ? {
-            ...previous,
-            x2: pointer.x,
-            y2: pointer.y,
-            targetContainerId,
-          }
-        : null,
-    );
+    setConnectionDragPreview((previous) => (previous ? { ...previous, x2: end.x, y2: end.y, targetContainerId } : null));
   };
 
   const completeConnectionDrag = async (targetContainerId: string | null) => {
     const current = connectionDragPreview;
     setConnectionDragPreview(null);
-    if (!current || !targetContainerId || !selectedWorkflowId) {
+    if (!current || !targetContainerId || !(await saveOpenForm())) {
       return;
     }
-    await createConnectionWithValidation(
+    const createdId = await createConnectionWithValidation(
       {
         fromContainerId: current.fromContainerId,
         toContainerId: targetContainerId,
-        controlFlowType: "THEN",
-        label:
-          current.outputPort === "true" ? "IF" : current.outputPort === "false" ? "ELSE" : "",
+        controlFlowType: usualConnectionType(containerById.get(current.fromContainerId)),
+        label: current.outputPort === "true" ? "if" : current.outputPort === "false" ? "else" : "",
       },
-      "Connection created.",
+      "Steps connected.",
     );
+    if (createdId) {
+      selectConnection(createdId);
+    }
   };
 
   const startCanvasPan = (clientX: number, clientY: number) => {
@@ -2912,8 +2770,12 @@ export default function App() {
         y: drag.originY + (event.clientY - drag.startY),
       });
     };
-    const onUp = () => {
+    const onUp = (event: PointerEvent) => {
       canvasPanDragRef.current = null;
+      if (Math.hypot(event.clientX - clientX, event.clientY - clientY) < 4) {
+        setConnectFromId(null);
+        void leaveStep(() => selectStep(""));
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -2941,13 +2803,13 @@ export default function App() {
   ) => {
     const impactLines: string[] = [];
     if (challenge.affectedWorkflowCount != null) {
-      impactLines.push(`Workflows: ${challenge.affectedWorkflowCount}`);
+      impactLines.push(`${challenge.affectedWorkflowCount} ${challenge.affectedWorkflowCount === 1 ? "map" : "maps"}`);
     }
     if (challenge.affectedContainerCount != null) {
-      impactLines.push(`Containers: ${challenge.affectedContainerCount}`);
+      impactLines.push(`${challenge.affectedContainerCount} ${challenge.affectedContainerCount === 1 ? "step" : "steps"}`);
     }
     if (challenge.affectedConnectionCount != null) {
-      impactLines.push(`Connections: ${challenge.affectedConnectionCount}`);
+      impactLines.push(`${challenge.affectedConnectionCount} ${challenge.affectedConnectionCount === 1 ? "connection" : "connections"}`);
     }
     setDeleteDialog({
       kind,
@@ -2958,71 +2820,6 @@ export default function App() {
       inputCode: "",
       error: null,
     });
-  };
-
-  const toggleSection = (section: PanelSection) => {
-    setOpenSections((old) => ({ ...old, [section]: !old[section] }));
-  };
-
-  const jumpToValidationTarget = (finding: WorkflowValidationFinding) => {
-    if (!finding.targetId) {
-      return;
-    }
-    if (finding.targetType === "container") {
-      setOpenSections((old) => ({ ...old, container: true }));
-      setSelectedContainerId(finding.targetId);
-      return;
-    }
-    if (finding.targetType === "connection") {
-      setHoveredConnectionId(finding.targetId);
-      return;
-    }
-    if (finding.targetType === "mergeNode") {
-      const mergeNode = mergeNodesInWorkflow.find((node) => node.id === finding.targetId);
-      if (mergeNode) {
-        setSelectedContainerId(mergeNode.targetContainerId);
-      }
-      return;
-    }
-    if (finding.targetType === "subflowCall") {
-      const subflowCall = subflowCallsInWorkflow.find((call) => call.id === finding.targetId);
-      if (subflowCall) {
-        setSelectedContainerId(subflowCall.sourceContainerId);
-      }
-      return;
-    }
-    if (finding.targetType === "parameterMapping") {
-      const mapping = parameterMappingsInWorkflow.find((item) => item.id === finding.targetId);
-      if (!mapping) {
-        return;
-      }
-      if (mapping.targetType === "container") {
-        setOpenSections((old) => ({ ...old, container: true }));
-        setSelectedContainerId(mapping.targetId);
-        return;
-      }
-      const subflowCall = subflowCallsInWorkflow.find((call) => call.id === mapping.targetId);
-      if (subflowCall) {
-        setSelectedContainerId(subflowCall.sourceContainerId);
-      }
-    }
-  };
-
-  const jumpToSimulationTarget = (event: SimulationEvent) => {
-    setMobilePanel("canvas");
-    if (event.containerId) {
-      setSelectedContainerId(event.containerId);
-    }
-    if (event.connectionId) {
-      setHoveredConnectionId(event.connectionId);
-    }
-  };
-
-  const enforceStrictValidationGate = (_entryPoint: string, _scope: "workflow" | "project") => {
-    void _entryPoint;
-    void _scope;
-    void strictValidationEnabled;
-    return true;
   };
 
   const panCanvasFromMiniMap = (x: number, y: number) => {
@@ -3037,11 +2834,18 @@ export default function App() {
     });
   };
 
-  const fitCanvasToView = () => {
+  /** The part of the canvas that the step form and the tools do not cover. */
+  const visibleCanvasArea = () => {
     const viewport = canvasViewportRef.current;
-    if (!viewport) {
-      return;
-    }
+    const covered = bottomBarRef.current?.offsetHeight ?? 0;
+    const width = viewport?.clientWidth ?? 0;
+    // The side panel lies over the right side of the canvas. Matches .side-panel in style.css.
+    const panel = sidePanelOpen && width > 900 ? 360 : 0;
+    return { width: width - panel, height: Math.max(160, (viewport?.clientHeight ?? 0) - covered - 40) };
+  };
+
+  const fitCanvasToView = (minZoom = 40) => {
+    const area = visibleCanvasArea();
     if (positionedNodes.length === 0) {
       setZoomPercent(100);
       setCanvasPan({ x: 0, y: 0 });
@@ -3058,38 +2862,66 @@ export default function App() {
       minX = Math.min(minX, x);
       minY = Math.min(minY, y);
       maxX = Math.max(maxX, x + NODE_WIDTH);
-      maxY = Math.max(maxY, y + NODE_HEIGHT);
+      maxY = Math.max(maxY, y + estimateNodeHeight(node.container));
     }
-    const padding = 48;
+    const padding = 24;
     const worldWidth = Math.max(1, maxX - minX + padding * 2);
     const worldHeight = Math.max(1, maxY - minY + padding * 2);
-    const nextScale = Math.min(viewport.clientWidth / worldWidth, viewport.clientHeight / worldHeight);
-    const zoom = Math.max(40, Math.min(200, Math.round((nextScale * 100) / 10) * 10));
+    const nextScale = Math.min(area.width / worldWidth, area.height / worldHeight);
+    const zoom = Math.max(minZoom, Math.min(100, Math.floor(nextScale * 20) * 5));
     const zoomScale = zoom / 100;
-    const centerX = (minX + maxX) / 2;
-    const centerY = (minY + maxY) / 2;
+    // When the map does not fit at the smallest zoom, show the beginning instead of the middle.
+    const align = (size: number, min: number, max: number) =>
+      (max - min + padding * 2) * zoomScale > size ? padding - min * zoomScale : size / 2 - ((min + max) / 2) * zoomScale;
     setZoomPercent(zoom);
     setCanvasPan({
-      x: viewport.clientWidth / 2 - centerX * zoomScale,
-      y: viewport.clientHeight / 2 - centerY * zoomScale,
+      x: align(area.width, minX, maxX),
+      y: align(area.height, minY, maxY),
     });
   };
+
+  useLayoutEffect(() => {
+    if (view === "editor" && fitWhenReadyRef.current && fitWhenReadyRef.current === selectedWorkflowId && positionedNodes.length > 0) {
+      fitWhenReadyRef.current = null;
+      fitCanvasToView(70);
+    }
+  }, [positionedNodes, scaleChanges, selectedWorkflowId, view]);
+
+  // Moves the canvas when the chosen step or connection would be hidden behind its own form.
+  const selectedEdge = canvasEdges.find((edge) => edge.id === selectedConnection?.id);
+  useEffect(() => {
+    const node = positionedNodeById.get(selectedContainerId);
+    const box = node
+      ? { x: node.x, y: node.y, width: NODE_WIDTH, height: estimateNodeHeight(node.container) }
+      : selectedEdge
+        ? { x: selectedEdge.labelX - 110, y: selectedEdge.labelY - 40, width: 220, height: 80 }
+        : null;
+    if (!box || view !== "editor") {
+      return;
+    }
+    const area = visibleCanvasArea();
+    const scale = zoomPercent / 100;
+    const margin = 24;
+    const shift = (start: number, length: number, size: number) =>
+      start < margin ? margin - start : Math.min(0, size - margin - start - length);
+    const dx = shift(box.x * scale + canvasPan.x, box.width * scale, area.width);
+    const dy = shift(box.y * scale + canvasPan.y, box.height * scale, area.height);
+    if (dx !== 0 || dy !== 0) {
+      setCanvasPan((old) => ({ x: old.x + dx, y: old.y + dy }));
+    }
+  }, [selectedContainerId, positionedNodeById.has(selectedContainerId), selectedEdge?.id]);
 
   const selectAdjacentContainer = (step: -1 | 1) => {
     if (visibleContainerIds.length === 0) {
       return;
     }
-    if (!selectedContainerId) {
-      setSelectedContainerId(visibleContainerIds[0]);
-      return;
-    }
     const index = visibleContainerIds.indexOf(selectedContainerId);
     if (index === -1) {
-      setSelectedContainerId(visibleContainerIds[0]);
+      void leaveStep(() => selectStep(visibleContainerIds[0]));
       return;
     }
     const nextIndex = Math.max(0, Math.min(index + step, visibleContainerIds.length - 1));
-    setSelectedContainerId(visibleContainerIds[nextIndex]);
+    void leaveStep(() => selectStep(visibleContainerIds[nextIndex]));
   };
 
   const undoLastCommand = async () => {
@@ -3156,7 +2988,6 @@ export default function App() {
       await autosaveRetryRef.current();
       autosaveRetryRef.current = null;
       setSaveState("saved");
-      setLastSavedAt(Date.now());
     } catch (error) {
       setSaveState("error");
       setNotice({ kind: "error", message: normalizeError(error) });
@@ -3165,571 +2996,11 @@ export default function App() {
     }
   };
 
-  const appendSimulationEvent = (event: Omit<SimulationEvent, "id" | "timestamp">) => {
-    setSimulationTimeline((old) => [
-      ...old,
-      {
-        ...event,
-        id: `${event.step}-${old.length}-${simulationRunCounterRef.current}`,
-        timestamp: Date.now().toString(),
-      },
-    ]);
-  };
-
-  const evaluateBranchCondition = (label: string | null, context: Record<string, unknown>) => {
-    const result = evaluateExpression(label ?? "", context);
-    return { passed: result.passed, reason: result.reason };
-  };
-
-  const applySimulationParameterMappings = (
-    targetType: ParameterMapping["targetType"],
-    targetId: string,
-    context: Record<string, unknown>,
-  ) => {
-    const mappings = getParameterMappingsForTarget(simulationMappingsRef.current, targetType, targetId);
-    for (const mapping of mappings) {
-      const evaluated = evaluateExpression(mapping.mapValue, context);
-      context[mapping.mapKey] = evaluated.value ?? evaluated.passed;
-    }
-  };
-
-  const mergeStepVariableDefaults = (
-    containerId: string,
-    context: Record<string, unknown>,
-    projectId: string,
-    workflowId: string,
-  ) => {
-    const stepDefaults = buildDefaultVariableContext(
-      simulationVariablesRef.current,
-      projectId,
-      workflowId,
-      containerId,
-    );
-    for (const [key, value] of Object.entries(stepDefaults)) {
-      if (context[key] === undefined) {
-        context[key] = value;
-      }
-    }
-  };
-
-  const mergeSubflowCallVariableDefaults = (
-    subflowCallId: string,
-    context: Record<string, unknown>,
-    projectId: string,
-    workflowId: string,
-  ) => {
-    const subflowDefaults = buildDefaultVariableContext(
-      simulationVariablesRef.current,
-      projectId,
-      workflowId,
-      null,
-      subflowCallId,
-    );
-    for (const [key, value] of Object.entries(subflowDefaults)) {
-      if (context[key] === undefined) {
-        context[key] = value;
-      }
-    }
-  };
-
-  const resetSimulationRunner = () => {
-    if (simulationTimerRef.current != null) {
-      window.clearInterval(simulationTimerRef.current);
-      simulationTimerRef.current = null;
-    }
-    setSimulationRunning(false);
-    setSimulationActiveContainerIds([]);
-    setSimulationActiveConnectionIds([]);
-    setSimulationTimeline([]);
-    setSimulationStepCount(0);
-    simulationContextRef.current = {};
-    simulationCallStackRef.current = [];
-    simulationRunCounterRef.current += 1;
-  };
-
-  const simulationStepOnce = useCallback(() => {
-    setSimulationActiveConnectionIds([]);
-    let shouldHalt = false;
-    setSimulationActiveContainerIds((activeContainers) => {
-      if (activeContainers.length === 0) {
-        appendSimulationEvent({
-          step: simulationStepCount,
-          kind: "halt",
-          message: "Simulation halted: no active containers.",
-          reason: "execution complete",
-        });
-        shouldHalt = true;
-        return [];
-      }
-      if (simulationStepCount >= simulationMaxSteps) {
-        appendSimulationEvent({
-          step: simulationStepCount,
-          kind: "halt",
-          message: "Simulation halted at max steps.",
-          reason: `limit ${simulationMaxSteps}`,
-        });
-        shouldHalt = true;
-        return [];
-      }
-
-      const currentStep = simulationStepCount + 1;
-      const nextContainerIds: string[] = [];
-      const chosenConnectionIds: string[] = [];
-      const mergeCounts = new Map<string, number>();
-
-      const resolveSimulationBranches = (containerId: string) => {
-        const branchContainer = simulationContainerById.get(containerId);
-        if (!branchContainer) {
-          return { nextIds: [] as string[], connectionIds: [] as string[] };
-        }
-        const outgoing = simulationOutgoingConnectionsByContainer.get(containerId) ?? [];
-        if (outgoing.length === 0) {
-          return { nextIds: [], connectionIds: [] };
-        }
-        const selectByPolicy = (connections: FlowConnection[]) =>
-          simulationDecisionPolicy === "last" ? connections[connections.length - 1] : connections[0];
-        const byType = (type: ControlFlowType) => outgoing.filter((connection) => connection.controlFlowType === type);
-        const thenLinks = byType("THEN");
-        const xorLinks = byType("XOR");
-        const orLinks = byType("OR");
-        const andLinks = byType("AND");
-        const loopLinks = byType("LOOP");
-        const fallbackLinks = outgoing.filter(
-          (connection) => !["THEN", "XOR", "OR", "AND", "LOOP"].includes(connection.controlFlowType),
-        );
-        let selected: FlowConnection[] = [];
-        let reason = "";
-        let requirePassingCondition = true;
-        if (branchContainer.containerType === "decision" && xorLinks.length > 0) {
-          const passing = xorLinks.filter((connection) =>
-            evaluateBranchCondition(connection.label, simulationContextRef.current).passed,
-          );
-          if (passing.length > 0) {
-            selected = [selectByPolicy(passing)];
-            reason = "decision XOR condition match";
-          } else {
-            selected = xorLinks.length > 0 ? [selectByPolicy(xorLinks)] : [];
-            reason = "decision XOR fallback";
-            requirePassingCondition = false;
-          }
-        } else if (andLinks.length > 0) {
-          const passing = andLinks.filter((connection) =>
-            evaluateBranchCondition(connection.label, simulationContextRef.current).passed,
-          );
-          if (passing.length > 0) {
-            selected = passing;
-            reason = "AND fan-out";
-          } else {
-            selected = andLinks;
-            reason = "AND fan-out (no explicit condition match)";
-            requirePassingCondition = false;
-          }
-        } else if (orLinks.length > 0) {
-          const passing = orLinks.filter((connection) =>
-            evaluateBranchCondition(connection.label, simulationContextRef.current).passed,
-          );
-          if (passing.length > 0) {
-            selected = passing;
-            reason = "OR branch set";
-          } else {
-            selected = [selectByPolicy(orLinks)];
-            reason = "OR fallback by policy";
-            requirePassingCondition = false;
-          }
-        } else if (xorLinks.length > 0) {
-          selected = [selectByPolicy(xorLinks)];
-          reason = "XOR by policy";
-          requirePassingCondition = false;
-        } else if (thenLinks.length > 0) {
-          selected = [selectByPolicy(thenLinks)];
-          reason = "THEN path";
-          requirePassingCondition = false;
-        } else if (loopLinks.length > 0) {
-          selected = [selectByPolicy(loopLinks)];
-          reason = "LOOP path";
-          requirePassingCondition = false;
-        } else if (fallbackLinks.length > 0) {
-          selected = [selectByPolicy(fallbackLinks)];
-          reason = "fallback control flow";
-          requirePassingCondition = false;
-        }
-        const resolvedNextIds: string[] = [];
-        const resolvedConnectionIds: string[] = [];
-        for (const connection of selected) {
-          const condition = evaluateBranchCondition(connection.label, simulationContextRef.current);
-          if (requirePassingCondition && !condition.passed) {
-            continue;
-          }
-          resolvedConnectionIds.push(connection.id);
-          resolvedNextIds.push(connection.toContainerId);
-          appendSimulationEvent({
-            step: currentStep,
-            kind: "branch",
-            containerId,
-            connectionId: connection.id,
-            message: `Branch ${connection.controlFlowType}: ${connectionSummary(connection.id)}`,
-            reason: requirePassingCondition
-              ? `${reason}; ${condition.reason}`
-              : `${reason}; ${condition.passed ? condition.reason : "selected without condition gate"}`,
-          });
-        }
-        return { nextIds: resolvedNextIds, connectionIds: resolvedConnectionIds };
-      };
-
-      const orderedActive = [...activeContainers].sort((a, b) => {
-        const pa = simulationContainerById.get(a)?.positionIndex ?? 0;
-        const pb = simulationContainerById.get(b)?.positionIndex ?? 0;
-        if (pa !== pb) {
-          return pa - pb;
-        }
-        return a.localeCompare(b);
-      });
-
-      for (const containerId of orderedActive) {
-        const container = simulationContainerById.get(containerId);
-        if (!container) {
-          continue;
-        }
-        mergeStepVariableDefaults(
-          containerId,
-          simulationContextRef.current,
-          selectedProjectId,
-          selectedWorkflowId,
-        );
-        applySimulationParameterMappings("container", containerId, simulationContextRef.current);
-        appendSimulationEvent({
-          step: currentStep,
-          kind: "step",
-          containerId,
-          message: `Execute container: ${container.title}`,
-        });
-        const subflowCall = simulationSubflowCallBySourceContainerId.get(containerId);
-        if (subflowCall) {
-          applySimulationParameterMappings("subflow_call", subflowCall.id, simulationContextRef.current);
-          mergeSubflowCallVariableDefaults(
-            subflowCall.id,
-            simulationContextRef.current,
-            selectedProjectId,
-            selectedWorkflowId,
-          );
-          const subflowStartContainerId = simulationStartContainerByWorkflowId.get(subflowCall.targetWorkflowId);
-          if (!subflowStartContainerId) {
-            appendSimulationEvent({
-              step: currentStep,
-              kind: "halt",
-              containerId,
-              message: `Subflow target has no START container: ${
-                simulationWorkflowById.get(subflowCall.targetWorkflowId)?.name ?? subflowCall.targetWorkflowId
-              }`,
-              reason: "composition entry missing",
-            });
-            shouldHalt = true;
-            continue;
-          }
-          simulationCallStackRef.current.push({
-            callerContainerId: containerId,
-            expectedOutputs: subflowCall.expectedOutputs,
-          });
-          for (const token of subflowCall.providedInputs) {
-            if (simulationContextRef.current[token] === undefined) {
-              simulationContextRef.current[token] = true;
-            }
-          }
-          nextContainerIds.push(subflowStartContainerId);
-          appendSimulationEvent({
-            step: currentStep,
-            kind: "branch",
-            containerId,
-            message: `Enter subflow: ${simulationWorkflowById.get(subflowCall.targetWorkflowId)?.name ?? subflowCall.targetWorkflowId}`,
-            reason: subflowCall.label ?? "composition call",
-          });
-          continue;
-        }
-
-        const outgoing = simulationOutgoingConnectionsByContainer.get(containerId) ?? [];
-        if (outgoing.length === 0) {
-          continue;
-        }
-
-        const selectByPolicy = (connections: FlowConnection[]) =>
-          simulationDecisionPolicy === "last" ? connections[connections.length - 1] : connections[0];
-
-        const byType = (type: ControlFlowType) => outgoing.filter((connection) => connection.controlFlowType === type);
-        const thenLinks = byType("THEN");
-        const xorLinks = byType("XOR");
-        const orLinks = byType("OR");
-        const andLinks = byType("AND");
-        const loopLinks = byType("LOOP");
-        const fallbackLinks = outgoing.filter((connection) => !["THEN", "XOR", "OR", "AND", "LOOP"].includes(connection.controlFlowType));
-
-        let selected: FlowConnection[] = [];
-        let reason = "";
-        let requirePassingCondition = true;
-
-        if (container.containerType === "decision" && xorLinks.length > 0) {
-          const passing = xorLinks.filter((connection) => evaluateBranchCondition(connection.label, simulationContextRef.current).passed);
-          if (passing.length > 0) {
-            selected = [selectByPolicy(passing)];
-            reason = "decision XOR condition match";
-          } else {
-            selected = xorLinks.length > 0 ? [selectByPolicy(xorLinks)] : [];
-            reason = "decision XOR fallback";
-            requirePassingCondition = false;
-          }
-        } else if (andLinks.length > 0) {
-          const passing = andLinks.filter((connection) => evaluateBranchCondition(connection.label, simulationContextRef.current).passed);
-          if (passing.length > 0) {
-            selected = passing;
-            reason = "AND fan-out";
-          } else {
-            selected = andLinks;
-            reason = "AND fan-out (no explicit condition match)";
-            requirePassingCondition = false;
-          }
-        } else if (orLinks.length > 0) {
-          const passing = orLinks.filter((connection) => evaluateBranchCondition(connection.label, simulationContextRef.current).passed);
-          if (passing.length > 0) {
-            selected = passing;
-            reason = "OR branch set";
-          } else {
-            selected = [selectByPolicy(orLinks)];
-            reason = "OR fallback by policy";
-            requirePassingCondition = false;
-          }
-        } else if (xorLinks.length > 0) {
-          selected = [selectByPolicy(xorLinks)];
-          reason = "XOR by policy";
-          requirePassingCondition = false;
-        } else if (thenLinks.length > 0) {
-          selected = [selectByPolicy(thenLinks)];
-          reason = "THEN path";
-          requirePassingCondition = false;
-        } else if (loopLinks.length > 0) {
-          selected = [selectByPolicy(loopLinks)];
-          reason = "LOOP path";
-          requirePassingCondition = false;
-        } else if (fallbackLinks.length > 0) {
-          selected = [selectByPolicy(fallbackLinks)];
-          reason = "fallback control flow";
-          requirePassingCondition = false;
-        }
-
-        for (const connection of selected) {
-          const condition = evaluateBranchCondition(connection.label, simulationContextRef.current);
-          if (requirePassingCondition && !condition.passed) {
-            continue;
-          }
-          chosenConnectionIds.push(connection.id);
-          nextContainerIds.push(connection.toContainerId);
-          mergeCounts.set(connection.toContainerId, (mergeCounts.get(connection.toContainerId) ?? 0) + 1);
-          const branchReason = requirePassingCondition
-            ? `${reason}; ${condition.reason}`
-            : `${reason}; ${condition.passed ? condition.reason : "selected without condition gate"}`;
-          appendSimulationEvent({
-            step: currentStep,
-            kind: "branch",
-            containerId,
-            connectionId: connection.id,
-            message: `Branch ${connection.controlFlowType}: ${connectionSummary(connection.id)}`,
-            reason: branchReason,
-          });
-        }
-      }
-
-      let dedupedNext = Array.from(new Set(nextContainerIds));
-      for (const [targetId, count] of mergeCounts.entries()) {
-        if (count < 2) {
-          continue;
-        }
-        const mergeNode = simulationMergeNodeByTargetContainer.get(targetId);
-        appendSimulationEvent({
-          step: currentStep,
-          kind: "merge",
-          containerId: targetId,
-          message: `Merge into ${simulationContainerById.get(targetId)?.title ?? "target"}`,
-          reason: mergeNode ? `explicit ${mergeNode.mergeLogicType}` : "implicit merge",
-        });
-      }
-
-      while (dedupedNext.length === 0 && simulationCallStackRef.current.length > 0) {
-        const frame = simulationCallStackRef.current.pop()!;
-        for (const token of frame.expectedOutputs) {
-          simulationContextRef.current[token] = true;
-        }
-        appendSimulationEvent({
-          step: currentStep,
-          kind: "branch",
-          containerId: frame.callerContainerId,
-          message: `Return from subflow to ${simulationContainerById.get(frame.callerContainerId)?.title ?? "caller"}`,
-          reason: "composition return",
-        });
-        const resumed = resolveSimulationBranches(frame.callerContainerId);
-        dedupedNext = Array.from(new Set(resumed.nextIds));
-        chosenConnectionIds.push(...resumed.connectionIds);
-      }
-
-      setSimulationActiveConnectionIds(chosenConnectionIds);
-      setSimulationStepCount(currentStep);
-
-      if (dedupedNext.length === 0) {
-        appendSimulationEvent({
-          step: currentStep,
-          kind: "halt",
-          message: "Simulation halted: no next step available.",
-          reason: simulationCallStackRef.current.length > 0 ? "subflow return had no continuation" : "terminal path reached",
-        });
-        shouldHalt = true;
-      }
-      return dedupedNext;
-    });
-
-    if (shouldHalt) {
-      setSimulationRunning(false);
-      if (simulationTimerRef.current != null) {
-        window.clearInterval(simulationTimerRef.current);
-        simulationTimerRef.current = null;
-      }
-    }
-  }, [
-    simulationContainerById,
-    connectionSummary,
-    simulationMergeNodeByTargetContainer,
-    simulationOutgoingConnectionsByContainer,
-    simulationSubflowCallBySourceContainerId,
-    simulationStartContainerByWorkflowId,
-    simulationWorkflowById,
-    simulationDecisionPolicy,
-    simulationMaxSteps,
-    simulationStepCount,
-    selectedProjectId,
-    selectedWorkflowId,
-  ]);
-
-  const parseSimulationContext = () => {
-    const trimmed = simulationContextText.trim();
-    let jsonContext: Record<string, unknown> = {};
-    if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        jsonContext = typeof parsed === "object" && parsed != null ? parsed : {};
-      } catch {
-        setNotice({ kind: "error", message: "Simulation context must be valid JSON object." });
-        return false;
-      }
-    }
-    const defaultContext = buildDefaultVariableContext(
-      simulationVariablesRef.current,
-      selectedProjectId,
-      selectedWorkflowId,
-    );
-    simulationContextRef.current = { ...defaultContext, ...jsonContext };
-    return true;
-  };
-
-  const startSimulation = () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    if (!enforceStrictValidationGate("simulation start", "workflow")) {
-      return;
-    }
-    if (!parseSimulationContext()) {
-      return;
-    }
-    const initialContainerId = startContainerId ?? containersInWorkflow[0]?.id;
-    if (!initialContainerId) {
-      setNotice({ kind: "error", message: "No containers to simulate." });
-      return;
-    }
-    if (simulationTimerRef.current != null) {
-      window.clearInterval(simulationTimerRef.current);
-      simulationTimerRef.current = null;
-    }
-    simulationCallStackRef.current = [];
-    setSimulationActiveContainerIds([initialContainerId]);
-    setSimulationActiveConnectionIds([]);
-    setSimulationTimeline([]);
-    setSimulationStepCount(0);
-    appendSimulationEvent({
-      step: 0,
-      kind: "step",
-      containerId: initialContainerId,
-      message: `Simulation started at ${containerById.get(initialContainerId)?.title ?? "start"}`,
-    });
-    setSimulationRunning(true);
-    simulationRunCounterRef.current += 1;
-  };
-
-  const pauseSimulation = () => {
-    setSimulationRunning(false);
-    if (simulationTimerRef.current != null) {
-      window.clearInterval(simulationTimerRef.current);
-      simulationTimerRef.current = null;
-    }
-  };
-
-  const stepSimulation = () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    if (simulationRunning) {
-      return;
-    }
-    if (!parseSimulationContext()) {
-      return;
-    }
-    if (simulationActiveContainerIds.length === 0) {
-      const initialContainerId = startContainerId ?? containersInWorkflow[0]?.id;
-      if (!initialContainerId) {
-        setNotice({ kind: "error", message: "No containers to simulate." });
-        return;
-      }
-      setSimulationActiveContainerIds([initialContainerId]);
-      setSimulationActiveConnectionIds([]);
-      setSimulationTimeline([]);
-      setSimulationStepCount(0);
-      appendSimulationEvent({
-        step: 0,
-        kind: "step",
-        containerId: initialContainerId,
-        message: `Simulation prepared at ${containerById.get(initialContainerId)?.title ?? "start"}`,
-      });
-      return;
-    }
-    simulationStepOnce();
-  };
-
-  useEffect(() => {
-    if (!simulationRunning) {
-      if (simulationTimerRef.current != null) {
-        window.clearInterval(simulationTimerRef.current);
-        simulationTimerRef.current = null;
-      }
-      return;
-    }
-    simulationTimerRef.current = window.setInterval(() => {
-      simulationStepOnce();
-    }, Math.max(120, simulationSpeedMs));
-    return () => {
-      if (simulationTimerRef.current != null) {
-        window.clearInterval(simulationTimerRef.current);
-        simulationTimerRef.current = null;
-      }
-    };
-  }, [simulationRunning, simulationSpeedMs, simulationStepOnce]);
-
-  useEffect(() => {
-    resetSimulationRunner();
-  }, [selectedWorkflowId]);
-
   const openProjectById = (projectId: string) => {
     const projectWorkflows = snapshot.workflows.filter((workflow) => workflow.projectId === projectId);
     setSelectedProjectId(projectId);
     setSelectedWorkflowId(projectWorkflows[0]?.id ?? "");
     setView("editor");
-    setMobilePanel("canvas");
   };
 
   const openProjectModal = (mode: ProjectModalState["mode"], project?: { id: string; name: string; description: string }) => {
@@ -3874,12 +3145,10 @@ export default function App() {
 
   const focusCommentTarget = (comment: FlowComment) => {
     if (comment.targetType === "container") {
-      setSelectedContainerId(comment.targetId);
-      setMobilePanel("canvas");
+      selectStep(comment.targetId);
       return;
     }
     setHoveredConnectionId(comment.targetId);
-    setMobilePanel("canvas");
   };
 
   const mergeNodeSummary = (mergeNode: MergeNode) => {
@@ -3887,32 +3156,10 @@ export default function App() {
     return `${mergeNode.mergeLogicType} merge into ${target}`;
   };
 
-  const renderEdgePath = (edge: CanvasEdge) => {
-    if (edge.controlFlowType === "LOOP") {
-      const offset = 60;
-      return `M ${edge.x1} ${edge.y1} C ${edge.x1 + offset} ${edge.y1 - offset}, ${edge.x2 - offset} ${edge.y2 - offset}, ${edge.x2} ${edge.y2}`;
-    }
-    // Horizontal (n8n-style) bezier: control points extend along the X axis.
-    const dx = Math.max(40, Math.abs(edge.x2 - edge.x1) / 2);
-    return `M ${edge.x1} ${edge.y1} C ${edge.x1 + dx} ${edge.y1}, ${edge.x2 - dx} ${edge.y2}, ${edge.x2} ${edge.y2}`;
-  };
-
-  const layoutClass = ["main-layout", leftCollapsed ? "left-collapsed" : "", rightCollapsed ? "right-collapsed" : ""]
-    .filter(Boolean)
-    .join(" ");
-
   const canvasScaleStyle: CSSProperties = {
     transform: `translate(${canvasPan.x}px, ${canvasPan.y}px) scale(${zoomPercent / 100})`,
     transformOrigin: "0 0",
   };
-
-  const simulationStatus: "idle" | "running" | "paused" | "halted" = simulationRunning
-    ? "running"
-    : simulationStepCount === 0
-      ? "idle"
-      : simulationActiveContainerIds.length === 0
-        ? "halted"
-        : "paused";
 
   const openWorkflowCreateModal = () => {
     setWorkflowCreateModal({
@@ -3921,36 +3168,25 @@ export default function App() {
     });
   };
 
-  const openPanelCreateModal = () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
+  const openWorkflowRenameModal = () => {
+    if (selectedWorkflow) {
+      setWorkflowCreateModal({
+        id: selectedWorkflow.id,
+        name: selectedWorkflow.name,
+        description: selectedWorkflow.description ?? "",
+      });
     }
-    setPanelCreateModal({
-      title: "",
-      description: "",
-      containerType: "step",
-      color: "blue",
-      parentContainerId: null,
-    });
   };
 
-  const openConnectionCreateModal = () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    setNotice({ kind: "info", message: "Drag from a node's output port (+) to another node's input port to connect." });
-  };
-
-  const openEditConnectionModal = (connectionId: string) => {
-    setHoveredConnectionId(connectionId);
-    setOpenSections((old) => ({ ...old, container: true }));
-  };
+  const openExportDialog = () => void leaveStep(() => setTransferDialog("export"));
+  const exportText = useMemo(
+    () => (transferDialog === "export" && appMap ? writeFunctionMap(toFunctionMap(appMap), { positions: true }) : ""),
+    [transferDialog, containersInWorkflow, connectionsInWorkflow, mergeNodesInWorkflow, selectedWorkflow],
+  );
 
   const openMergeNodeCreateModal = () => {
     if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
+      setNotice({ kind: "error", message: "Choose a map first." });
       return;
     }
     setMergeNodeModal({
@@ -3977,7 +3213,7 @@ export default function App() {
 
   const openCommentCreateModal = (targetType: CommentTargetType, targetId: string, parentCommentId: string | null = null) => {
     if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
+      setNotice({ kind: "error", message: "Choose a map first." });
       return;
     }
     if (!targetId) {
@@ -4014,721 +3250,16 @@ export default function App() {
     });
   };
 
-  const openCreateSubflowCallModal = () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    setSubflowCallModal({
-      id: null,
-      sourceContainerId: selectedContainerId || "",
-      targetWorkflowId: "",
-      providedInputsText: "",
-      expectedOutputsText: "",
-      label: "",
-    });
-  };
-
-  const openEditSubflowCallModal = (subflowCallId: string) => {
-    const subflowCall = subflowCallsInWorkflow.find((item) => item.id === subflowCallId);
-    if (!subflowCall) {
-      setNotice({ kind: "error", message: "Subflow call no longer exists." });
-      return;
-    }
-    setSubflowCallModal({
-      id: subflowCall.id,
-      sourceContainerId: subflowCall.sourceContainerId,
-      targetWorkflowId: subflowCall.targetWorkflowId,
-      providedInputsText: subflowCall.providedInputs.join(", "),
-      expectedOutputsText: subflowCall.expectedOutputs.join(", "),
-      label: subflowCall.label ?? "",
-    });
-  };
-
-  const submitSubflowCallModal = async () => {
-    if (!subflowCallModal || !selectedWorkflowId) {
-      return;
-    }
-    if (!subflowCallModal.sourceContainerId || !subflowCallModal.targetWorkflowId) {
-      setNotice({ kind: "error", message: "Source container and target workflow are required." });
-      return;
-    }
-    if (subflowCallModal.targetWorkflowId === selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Subflow cannot target the same workflow." });
-      return;
-    }
-    const duplicateSource = subflowCallsInWorkflow.find(
-      (call) =>
-        call.sourceContainerId === subflowCallModal.sourceContainerId && call.id !== subflowCallModal.id,
-    );
-    if (duplicateSource) {
-      setNotice({ kind: "error", message: "This container already has a subflow call." });
-      return;
-    }
-    try {
-      setBusy(true);
-      const payload = {
-        sourceContainerId: subflowCallModal.sourceContainerId,
-        targetWorkflowId: subflowCallModal.targetWorkflowId,
-        providedInputs: parseContractTokens(subflowCallModal.providedInputsText),
-        expectedOutputs: parseContractTokens(subflowCallModal.expectedOutputsText),
-        label: subflowCallModal.label.trim(),
-      };
-      if (subflowCallModal.id) {
-        await api.updateSubflowCall({
-          id: subflowCallModal.id,
-          ...payload,
-        });
-        await refresh("Subflow call updated.");
-      } else {
-        await api.createSubflowCall({
-          workflowId: selectedWorkflowId,
-          ...payload,
-        });
-        await refresh("Subflow call created.");
-      }
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-      setSubflowCallModal(null);
-    } catch (error) {
-      autosaveRetryRef.current = () => submitSubflowCallModal();
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const deleteSubflowCall = async (subflowCallId: string) => {
-    try {
-      setBusy(true);
-      await api.deleteSubflowCall(subflowCallId);
-      await refresh("Subflow call removed.");
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-    } catch (error) {
-      autosaveRetryRef.current = () => deleteSubflowCall(subflowCallId);
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const openCreateVariableModal = () => {
-    if (!selectedWorkflowId || !selectedProjectId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    setVariableModal({
-      id: null,
-      scope: "workflow",
-      name: "",
-      variableType: "string",
-      defaultValue: "",
-      containerId: selectedContainerId || "",
-      subflowCallId: "",
-    });
-  };
-
-  const openEditVariableModal = (variableId: string) => {
-    const variable = workflowVariablesInWorkflow.find((item) => item.id === variableId);
-    if (!variable) {
-      setNotice({ kind: "error", message: "Variable no longer exists." });
-      return;
-    }
-    setVariableModal({
-      id: variable.id,
-      scope: variable.scope,
-      name: variable.name,
-      variableType: variable.variableType,
-      defaultValue: variable.defaultValue,
-      containerId: variable.containerId ?? "",
-      subflowCallId: variable.subflowCallId ?? "",
-    });
-  };
-
-  const submitVariableModal = async () => {
-    if (!variableModal || !selectedWorkflowId || !selectedProjectId) {
-      return;
-    }
-    const name = variableModal.name.trim();
-    if (!name) {
-      setNotice({ kind: "error", message: "Variable name is required." });
-      return;
-    }
-    if (variableModal.scope === "step" && !variableModal.containerId) {
-      setNotice({ kind: "error", message: "Choose a step container for step-scoped variables." });
-      return;
-    }
-    if (variableModal.scope === "subflow-call" && !variableModal.subflowCallId) {
-      setNotice({ kind: "error", message: "Choose a subflow call for subflow-scoped variables." });
-      return;
-    }
-    try {
-      setBusy(true);
-      if (variableModal.id) {
-        const beforeVariable = workflowVariablesInWorkflow.find((item) => item.id === variableModal.id);
-        if (!beforeVariable) {
-          throw new Error("Variable no longer exists.");
-        }
-        const afterVariable = await api.updateWorkflowVariable({
-          id: variableModal.id,
-          name,
-          variableType: variableModal.variableType,
-          defaultValue: variableModal.defaultValue,
-        });
-        pushHistoryCommand({
-          label: "Update variable",
-          undo: async () => {
-            await api.updateWorkflowVariable({
-              id: beforeVariable.id,
-              name: beforeVariable.name,
-              variableType: beforeVariable.variableType,
-              defaultValue: beforeVariable.defaultValue,
-            });
-            await refresh();
-          },
-          redo: async () => {
-            await api.updateWorkflowVariable({
-              id: afterVariable.id,
-              name: afterVariable.name,
-              variableType: afterVariable.variableType,
-              defaultValue: afterVariable.defaultValue,
-            });
-            await refresh();
-          },
-        });
-        await refresh("Variable updated.");
-      } else {
-        const createInput = {
-          scope: variableModal.scope,
-          name,
-          variableType: variableModal.variableType,
-          defaultValue: variableModal.defaultValue,
-          projectId: variableModal.scope === "global" ? selectedProjectId : null,
-          workflowId:
-            variableModal.scope === "workflow" || variableModal.scope === "step" ? selectedWorkflowId : null,
-          containerId: variableModal.scope === "step" ? variableModal.containerId : null,
-          subflowCallId: variableModal.scope === "subflow-call" ? variableModal.subflowCallId : null,
-        };
-        let createdVariableId = (await api.createWorkflowVariable(createInput)).id;
-        pushHistoryCommand({
-          label: "Create variable",
-          undo: async () => {
-            await api.deleteWorkflowVariable(createdVariableId);
-            await refresh();
-          },
-          redo: async () => {
-            const recreated = await api.createWorkflowVariable(createInput);
-            createdVariableId = recreated.id;
-            await refresh();
-          },
-        });
-        await refresh("Variable created.");
-      }
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-      setVariableModal(null);
-    } catch (error) {
-      autosaveRetryRef.current = () => submitVariableModal();
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const deleteWorkflowVariable = async (variableId: string) => {
-    try {
-      setBusy(true);
-      const beforeVariable = workflowVariablesInWorkflow.find((item) => item.id === variableId);
-      if (!beforeVariable) {
-        throw new Error("Variable no longer exists.");
-      }
-      const recreateInput = {
-        scope: beforeVariable.scope,
-        name: beforeVariable.name,
-        variableType: beforeVariable.variableType,
-        defaultValue: beforeVariable.defaultValue,
-        projectId: beforeVariable.projectId,
-        workflowId: beforeVariable.workflowId,
-        containerId: beforeVariable.containerId,
-        subflowCallId: beforeVariable.subflowCallId,
-      };
-      let currentVariableId = beforeVariable.id;
-      await api.deleteWorkflowVariable(currentVariableId);
-      pushHistoryCommand({
-        label: "Delete variable",
-        undo: async () => {
-          const recreated = await api.createWorkflowVariable(recreateInput);
-          currentVariableId = recreated.id;
-          await refresh();
-        },
-        redo: async () => {
-          await api.deleteWorkflowVariable(currentVariableId);
-          await refresh();
-        },
-      });
-      await refresh("Variable removed. Use Undo to restore it.");
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-    } catch (error) {
-      autosaveRetryRef.current = () => deleteWorkflowVariable(variableId);
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const openCreateMappingModal = (targetType: ParameterMapping["targetType"], targetId: string) => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    if (!targetId) {
-      setNotice({ kind: "error", message: "Select a valid mapping target first." });
-      return;
-    }
-    setMappingModal({
-      id: null,
-      targetType,
-      targetId,
-      mapKey: "",
-      mapValue: "",
-    });
-  };
-
-  const openEditMappingModal = (mappingId: string) => {
-    const mapping = parameterMappingsInWorkflow.find((item) => item.id === mappingId);
-    if (!mapping) {
-      setNotice({ kind: "error", message: "Parameter mapping no longer exists." });
-      return;
-    }
-    setMappingModal({
-      id: mapping.id,
-      targetType: mapping.targetType,
-      targetId: mapping.targetId,
-      mapKey: mapping.mapKey,
-      mapValue: mapping.mapValue,
-    });
-  };
-
-  const submitMappingModal = async () => {
-    if (!mappingModal || !selectedWorkflowId) {
-      return;
-    }
-    const mapKey = mappingModal.mapKey.trim();
-    const mapValue = mappingModal.mapValue.trim();
-    if (!mapKey || !mapValue) {
-      setNotice({ kind: "error", message: "Mapping key and expression are required." });
-      return;
-    }
-    try {
-      setBusy(true);
-      if (mappingModal.id) {
-        const beforeMapping = parameterMappingsInWorkflow.find((item) => item.id === mappingModal.id);
-        if (!beforeMapping) {
-          throw new Error("Parameter mapping no longer exists.");
-        }
-        const afterMapping = await api.updateParameterMapping({
-          id: mappingModal.id,
-          mapKey,
-          mapValue,
-        });
-        pushHistoryCommand({
-          label: "Update parameter mapping",
-          undo: async () => {
-            await api.updateParameterMapping({
-              id: beforeMapping.id,
-              mapKey: beforeMapping.mapKey,
-              mapValue: beforeMapping.mapValue,
-            });
-            await refresh();
-          },
-          redo: async () => {
-            await api.updateParameterMapping({
-              id: afterMapping.id,
-              mapKey: afterMapping.mapKey,
-              mapValue: afterMapping.mapValue,
-            });
-            await refresh();
-          },
-        });
-        await refresh("Parameter mapping updated.");
-      } else {
-        const createInput = {
-          workflowId: selectedWorkflowId,
-          targetType: mappingModal.targetType,
-          targetId: mappingModal.targetId,
-          mapKey,
-          mapValue,
-        };
-        let createdMappingId = (await api.createParameterMapping(createInput)).id;
-        pushHistoryCommand({
-          label: "Create parameter mapping",
-          undo: async () => {
-            await api.deleteParameterMapping(createdMappingId);
-            await refresh();
-          },
-          redo: async () => {
-            const recreated = await api.createParameterMapping(createInput);
-            createdMappingId = recreated.id;
-            await refresh();
-          },
-        });
-        await refresh("Parameter mapping created.");
-      }
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-      setMappingModal(null);
-    } catch (error) {
-      autosaveRetryRef.current = () => submitMappingModal();
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const deleteParameterMapping = async (mappingId: string) => {
-    try {
-      setBusy(true);
-      const beforeMapping = parameterMappingsInWorkflow.find((item) => item.id === mappingId);
-      if (!beforeMapping) {
-        throw new Error("Parameter mapping no longer exists.");
-      }
-      const recreateInput = {
-        workflowId: beforeMapping.workflowId,
-        targetType: beforeMapping.targetType,
-        targetId: beforeMapping.targetId,
-        mapKey: beforeMapping.mapKey,
-        mapValue: beforeMapping.mapValue,
-      };
-      let currentMappingId = beforeMapping.id;
-      await api.deleteParameterMapping(currentMappingId);
-      pushHistoryCommand({
-        label: "Delete parameter mapping",
-        undo: async () => {
-          const recreated = await api.createParameterMapping(recreateInput);
-          currentMappingId = recreated.id;
-          await refresh();
-        },
-        redo: async () => {
-          await api.deleteParameterMapping(currentMappingId);
-          await refresh();
-        },
-      });
-      await refresh("Parameter mapping removed. Use Undo to restore it.");
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-    } catch (error) {
-      autosaveRetryRef.current = () => deleteParameterMapping(mappingId);
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const openCreateTestScenarioModal = () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    setTestScenarioModal({
-      id: null,
-      name: "",
-      description: "",
-      inputPayloadText: "{\n  \"default\": true\n}",
-      decisionPolicy: simulationDecisionPolicy,
-      maxSteps: simulationMaxSteps,
-      assertionsText: formatScenarioAssertions(DEFAULT_SCENARIO_ASSERTIONS),
-    });
-  };
-
-  const openEditTestScenarioModal = (scenarioId: string) => {
-    const scenario = testScenariosInWorkflow.find((item) => item.id === scenarioId);
-    if (!scenario) {
-      setNotice({ kind: "error", message: "Test scenario no longer exists." });
-      return;
-    }
-    setTestScenarioModal({
-      id: scenario.id,
-      name: scenario.name,
-      description: scenario.description,
-      inputPayloadText: JSON.stringify(scenario.inputPayload, null, 2),
-      decisionPolicy: scenario.decisionPolicy,
-      maxSteps: scenario.maxSteps,
-      assertionsText: formatScenarioAssertions(scenario.assertions),
-    });
-  };
-
-  const parseScenarioModalPayload = () => {
-    if (!testScenarioModal) {
-      return null;
-    }
-    let inputPayload: Record<string, unknown>;
-    let assertions: TestScenarioAssertion[];
-    try {
-      const parsedPayload = JSON.parse(testScenarioModal.inputPayloadText || "{}") as unknown;
-      if (!parsedPayload || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
-        throw new Error("Input payload must be a JSON object.");
-      }
-      inputPayload = parsedPayload as Record<string, unknown>;
-    } catch (error) {
-      setNotice({ kind: "error", message: normalizeError(error) });
-      return null;
-    }
-    try {
-      const parsedAssertions = JSON.parse(testScenarioModal.assertionsText || "[]") as unknown;
-      if (!Array.isArray(parsedAssertions)) {
-        throw new Error("Assertions must be a JSON array.");
-      }
-      assertions = parsedAssertions as TestScenarioAssertion[];
-      validateScenarioAssertions(assertions);
-    } catch (error) {
-      setNotice({ kind: "error", message: normalizeError(error) });
-      return null;
-    }
-    return {
-      name: testScenarioModal.name.trim(),
-      description: testScenarioModal.description,
-      inputPayload,
-      decisionPolicy: testScenarioModal.decisionPolicy,
-      maxSteps: Math.max(1, Math.min(5000, testScenarioModal.maxSteps || 1)),
-      assertions,
-    };
-  };
-
-  const submitTestScenarioModal = async () => {
-    if (!testScenarioModal || !selectedWorkflowId) {
-      return;
-    }
-    const payload = parseScenarioModalPayload();
-    if (!payload) {
-      return;
-    }
-    if (!payload.name) {
-      setNotice({ kind: "error", message: "Scenario name is required." });
-      return;
-    }
-    try {
-      setBusy(true);
-      if (testScenarioModal.id) {
-        const beforeScenario = testScenariosInWorkflow.find((item) => item.id === testScenarioModal.id);
-        if (!beforeScenario) {
-          throw new Error("Test scenario no longer exists.");
-        }
-        const afterScenario = await api.updateTestScenario({
-          id: testScenarioModal.id,
-          ...payload,
-        });
-        pushHistoryCommand({
-          label: "Update test scenario",
-          undo: async () => {
-            await api.updateTestScenario({
-              id: beforeScenario.id,
-              name: beforeScenario.name,
-              description: beforeScenario.description,
-              inputPayload: beforeScenario.inputPayload,
-              decisionPolicy: beforeScenario.decisionPolicy,
-              maxSteps: beforeScenario.maxSteps,
-              assertions: beforeScenario.assertions,
-            });
-            await refresh();
-          },
-          redo: async () => {
-            await api.updateTestScenario({
-              id: afterScenario.id,
-              name: afterScenario.name,
-              description: afterScenario.description,
-              inputPayload: afterScenario.inputPayload,
-              decisionPolicy: afterScenario.decisionPolicy,
-              maxSteps: afterScenario.maxSteps,
-              assertions: afterScenario.assertions,
-            });
-            await refresh();
-          },
-        });
-        await refresh("Test scenario updated.");
-      } else {
-        const createInput = { workflowId: selectedWorkflowId, ...payload };
-        let createdScenarioId = (await api.createTestScenario(createInput)).id;
-        pushHistoryCommand({
-          label: "Create test scenario",
-          undo: async () => {
-            await api.deleteTestScenario(createdScenarioId);
-            await refresh();
-          },
-          redo: async () => {
-            const recreated = await api.createTestScenario(createInput);
-            createdScenarioId = recreated.id;
-            await refresh();
-          },
-        });
-        await refresh("Test scenario created.");
-      }
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-      setTestScenarioModal(null);
-    } catch (error) {
-      autosaveRetryRef.current = () => submitTestScenarioModal();
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const deleteTestScenario = async (scenarioId: string) => {
-    try {
-      setBusy(true);
-      const beforeScenario = testScenariosInWorkflow.find((item) => item.id === scenarioId);
-      if (!beforeScenario) {
-        throw new Error("Test scenario no longer exists.");
-      }
-      const recreateInput = {
-        workflowId: beforeScenario.workflowId,
-        name: beforeScenario.name,
-        description: beforeScenario.description,
-        inputPayload: beforeScenario.inputPayload,
-        decisionPolicy: beforeScenario.decisionPolicy,
-        maxSteps: beforeScenario.maxSteps,
-        assertions: beforeScenario.assertions,
-      };
-      let currentScenarioId = beforeScenario.id;
-      await api.deleteTestScenario(currentScenarioId);
-      pushHistoryCommand({
-        label: "Delete test scenario",
-        undo: async () => {
-          const recreated = await api.createTestScenario(recreateInput);
-          currentScenarioId = recreated.id;
-          await refresh();
-        },
-        redo: async () => {
-          await api.deleteTestScenario(currentScenarioId);
-          await refresh();
-        },
-      });
-      setScenarioRunResults((old) => {
-        const next = { ...old };
-        delete next[scenarioId];
-        return next;
-      });
-      await refresh("Test scenario removed. Use Undo to restore it.");
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-    } catch (error) {
-      autosaveRetryRef.current = () => deleteTestScenario(scenarioId);
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const runTestScenario = (scenarioId: string) => {
-    const scenario = testScenariosInWorkflow.find((item) => item.id === scenarioId);
-    if (!scenario) {
-      setNotice({ kind: "error", message: "Test scenario no longer exists." });
-      return;
-    }
-    const result = runWorkflowTestScenario(snapshot, scenario, validationFindings);
-    setScenarioRunResults((old) => ({ ...old, [scenario.id]: result }));
-    setNotice({
-      kind: result.passed ? "info" : "error",
-      message: `${scenario.name}: ${result.passed ? "passed" : "failed"}`,
-    });
-  };
-
-  const runAllTestScenarios = () => {
-    if (testScenariosInWorkflow.length === 0) {
-      setNotice({ kind: "error", message: "No test scenarios to run." });
-      return;
-    }
-    const nextResults: Record<string, ScenarioRunResult> = {};
-    for (const scenario of testScenariosInWorkflow) {
-      nextResults[scenario.id] = runWorkflowTestScenario(snapshot, scenario, validationFindings);
-    }
-    setScenarioRunResults((old) => ({ ...old, ...nextResults }));
-    const failedCount = Object.values(nextResults).filter((result) => !result.passed).length;
-    setNotice({
-      kind: failedCount === 0 ? "info" : "error",
-      message: `${testScenariosInWorkflow.length - failedCount}/${testScenariosInWorkflow.length} scenarios passed.`,
-    });
-  };
-
-  const jumpToScenarioFailure = (result: ScenarioRunResult) => {
-    const failedAssertion = result.assertionResults.find((item) => !item.passed);
-    const targetId = failedAssertion?.targetId ?? result.events.find((event) => event.containerId)?.containerId;
-    if (!targetId) {
-      return;
-    }
-    if (containerById.has(targetId)) {
-      setSelectedContainerId(targetId);
-      setMobilePanel("canvas");
-      return;
-    }
-    if (connectionsInWorkflow.some((connection) => connection.id === targetId)) {
-      setHoveredConnectionId(targetId);
-    }
-  };
-
-  const saveWorkflowContract = async () => {
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    try {
-      setBusy(true);
-      await api.upsertWorkflowContract({
-        workflowId: selectedWorkflowId,
-        inputs: parseContractTokens(workflowContractInputsText),
-        outputs: parseContractTokens(workflowContractOutputsText),
-      });
-      await refresh("Workflow interface contract saved.");
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-    } catch (error) {
-      autosaveRetryRef.current = () => saveWorkflowContract();
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const clearWorkflowContract = async () => {
-    if (!selectedWorkflowId) {
-      return;
-    }
-    try {
-      setBusy(true);
-      await api.deleteWorkflowContract(selectedWorkflowId);
-      await refresh("Workflow interface contract cleared.");
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-    } catch (error) {
-      autosaveRetryRef.current = () => clearWorkflowContract();
-      setSaveState("error");
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const submitMergeNodeModal = async () => {
     if (!mergeNodeModal) {
       return;
     }
     if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
+      setNotice({ kind: "error", message: "Choose a map first." });
       return;
     }
     if (!mergeNodeModal.targetContainerId) {
-      setNotice({ kind: "error", message: "Merge target container is required." });
+      setNotice({ kind: "error", message: "Merge target step is required." });
       return;
     }
     try {
@@ -4843,7 +3374,7 @@ export default function App() {
       return;
     }
     if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
+      setNotice({ kind: "error", message: "Choose a map first." });
       return;
     }
     if (!commentModal.body.trim()) {
@@ -4975,75 +3506,34 @@ export default function App() {
       return;
     }
     if (!workflowCreateModal.name.trim()) {
-      setNotice({ kind: "error", message: "Workflow name is required." });
+      setNotice({ kind: "error", message: "Map name is required." });
       return;
     }
     try {
       setBusy(true);
+      if (workflowCreateModal.id) {
+        await api.updateWorkflow(workflowCreateModal.id, workflowCreateModal.name, workflowCreateModal.description);
+        setWorkflowCreateModal(null);
+        await refresh();
+        return;
+      }
       const workflow = await api.createWorkflow(selectedProjectId, workflowCreateModal.name, workflowCreateModal.description);
       startProvisionedWorkflowIds.current.add(workflow.id);
       await api.createContainer({
         workflowId: workflow.id,
         parentContainerId: null,
         title: "START",
-        description: "Entry point for this workflow",
+        description: "Entry point for this map",
         containerType: "step",
         color: "green",
         positionIndex: 0,
         metadata: { system: "start", fixed: true },
       });
-      setSelectedWorkflowId(workflow.id);
       setWorkflowCreateModal(null);
-      await refresh("Workflow created.");
+      selectStep("");
+      setMapTrail((old) => (workflowCreateModal.fromStep ? [...old, selectedWorkflowId] : []));
+      await refresh(undefined, { preferredProjectId: selectedProjectId, preferredWorkflowId: workflow.id });
     } catch (error) {
-      setNotice({ kind: "error", message: normalizeError(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const submitPanelCreateModal = async () => {
-    if (!panelCreateModal) {
-      return;
-    }
-    if (!selectedWorkflowId) {
-      setNotice({ kind: "error", message: "Choose a workflow first." });
-      return;
-    }
-    if (!panelCreateModal.title.trim()) {
-      setNotice({ kind: "error", message: "Container title is required." });
-      return;
-    }
-    try {
-      setBusy(true);
-      const createInput: ContainerInput = {
-        workflowId: selectedWorkflowId,
-        parentContainerId: panelCreateModal.parentContainerId,
-        title: panelCreateModal.title,
-        description: panelCreateModal.description,
-        containerType: panelCreateModal.containerType,
-        color: panelCreateModal.color,
-      };
-      let currentContainerId = ((await api.createContainer(createInput)) as FlowContainer).id;
-      pushHistoryCommand({
-        label: "Create container",
-        undo: async () => {
-          await api.deleteContainer(currentContainerId);
-          await refresh();
-        },
-        redo: async () => {
-          const recreated = (await api.createContainer(createInput)) as FlowContainer;
-          currentContainerId = recreated.id;
-          await refresh();
-        },
-      });
-      setPanelCreateModal(null);
-      await refresh("Container created.");
-      autosaveRetryRef.current = null;
-      scheduleAutosaveStatus();
-    } catch (error) {
-      autosaveRetryRef.current = () => submitPanelCreateModal();
-      setSaveState("error");
       setNotice({ kind: "error", message: normalizeError(error) });
     } finally {
       setBusy(false);
@@ -5066,7 +3556,7 @@ export default function App() {
         await api.deleteWorkflow(deleteDialog.id, deleteDialog.challenge.token, deleteDialog.inputCode.trim());
         setSelectedWorkflowId("");
         resetContainerDraft();
-        await refresh("Workflow deleted.");
+        await refresh("Map deleted.");
       }
       setDeleteDialog(null);
     } catch (error) {
@@ -5124,45 +3614,83 @@ export default function App() {
   const commandItems: CommandPaletteItem[] = [
     {
       id: "create-workflow",
-      label: "Create Workflow",
-      hint: "Start a new workflow in the selected project",
+      label: "New map",
+      hint: "Start a new map in the selected project",
       disabled: !selectedProjectId,
       run: openWorkflowCreateModal,
     },
     {
       id: "create-container",
-      label: "Create Container",
+      label: "Add step",
       hint: "Add a new step, decision, input, or output",
       disabled: !selectedWorkflowId,
-      run: openPanelCreateModal,
+      run: () => void addStep("step"),
     },
     {
       id: "create-connection",
-      label: "Create Connection",
-      hint: "Connect two containers",
-      disabled: !selectedWorkflowId,
-      run: openConnectionCreateModal,
+      label: "Connect the chosen step",
+      hint: "Then click the step that comes after it",
+      disabled: !selectedContainerId,
+      run: () => startConnect(),
     },
     {
       id: "duplicate-container",
-      label: "Duplicate Selected Container",
-      hint: "Copy the selected non-START container",
+      label: "Duplicate the chosen step",
+      hint: "Copy the selected non-START",
       disabled: !selectedContainerId || isStartContainerSelected,
       run: () => void duplicateContainer(),
     },
     {
       id: "fit-view",
-      label: "Fit Canvas to View",
-      hint: "Zoom and pan so the workflow fits",
+      label: "Fit map to screen",
+      hint: "Zoom and pan so the map fits",
       disabled: !selectedWorkflowId,
-      run: fitCanvasToView,
+      run: () => fitCanvasToView(),
+    },
+    {
+      id: "check",
+      label: "Check this map",
+      hint: "List steps and paths that make no sense",
+      disabled: !selectedWorkflowId,
+      run: () => {
+        setMapUpdate(null);
+        setCheckOpen(true);
+      },
+    },
+    {
+      id: "change-with-ai",
+      label: "Change this map with AI",
+      hint: "Copy a request, paste the answer, see what changed",
+      disabled: !selectedWorkflowId,
+      run: () => setAiDialog({ fixProblems: false }),
+    },
+    {
+      id: "link-file",
+      label: linkedFile ? "Linked file" : "Link this map to a file",
+      hint: "The map follows the file when an AI tool changes it",
+      disabled: !selectedWorkflowId,
+      run: () => setFileDialogOpen(true),
     },
     {
       id: "import-export",
-      label: "Import / Export",
-      hint: "Open the import and export dialog",
+      label: "Import a map",
+      hint: "Open a JSON file or paste JSON",
       disabled: false,
-      run: () => setImportExportModalOpen(true),
+      run: () => setTransferDialog("import"),
+    },
+    {
+      id: "export",
+      label: "Export this map",
+      hint: "Get the map as JSON",
+      disabled: !selectedWorkflowId,
+      run: openExportDialog,
+    },
+    {
+      id: "settings",
+      label: "Settings",
+      hint: "Text size, UI scale and space between steps",
+      disabled: false,
+      run: () => setSettingsOpen(true),
     },
   ];
 
@@ -5180,7 +3708,7 @@ export default function App() {
 
   const openContainerContextMenu = (containerId: string, x: number, y: number) => {
     contextMenuOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setSelectedContainerId(containerId);
+    selectStep(containerId);
     setContextMenu({ kind: "container", targetId: containerId, x, y });
   };
 
@@ -5196,48 +3724,20 @@ export default function App() {
     setReuseSourceWorkflowId,
     setReuseName,
     setReuseNotes,
-    scenarioRunResults,
     setCommentFilter,
     setCommentSearch,
-    setSimulationDecisionPolicy,
-    setSimulationMaxSteps,
-    setSimulationSpeedMs,
-    setSimulationContextText,
-    simulationActiveConnectionIds,
-    simulationTimeline,
     commentCountByContainer,
     commentCountByConnection,
     filteredComments,
     sourceWorkflows,
-    projectValidationErrorCount,
-    validationCounts,
-    containerValidationSeverityById,
-    connectionValidationSeverityById,
     runReuse,
-    jumpToValidationTarget,
-    jumpToSimulationTarget,
-    startSimulation,
-    pauseSimulation,
-    stepSimulation,
     commentTargetSummary,
     focusCommentTarget,
     mergeNodeSummary,
-    simulationStatus,
     openMergeNodeCreateModal,
     openMergeNodeEditModal,
     openCommentCreateModal,
     openCommentEditModal,
-    openCreateSubflowCallModal,
-    openEditSubflowCallModal,
-    openCreateVariableModal,
-    openEditVariableModal,
-    openCreateMappingModal,
-    openEditMappingModal,
-    openCreateTestScenarioModal,
-    openEditTestScenarioModal,
-    runTestScenario,
-    runAllTestScenarios,
-    jumpToScenarioFailure,
   });
 
   const contextMenuStyle: CSSProperties | undefined = contextMenu
@@ -5249,62 +3749,111 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <TopBar
-        view={view}
-        selectedProjectName={selectedProject?.name ?? ""}
-        selectedWorkflowName={selectedWorkflow?.name ?? ""}
-        busy={busy}
-        saveState={saveState}
-        canRetrySave={Boolean(autosaveRetryRef.current)}
-        lastSavedAt={lastSavedAt}
-        onBackToProjects={() => setView("projects")}
-        onSync={() => void refresh("State synced from local database.")}
-        onRetryAutosave={() => void retryAutosave()}
-        onOpenImportExport={() => setImportExportModalOpen(true)}
-      />
-
-      {importExportModalOpen ? (
-        <Dialog title="Import / Export" className="import-export-modal" onClose={() => setImportExportModalOpen(false)}>
+      {aiDialog && appMap ? (
+        <AiChangeDialog
+          mapName={appMap.workflow.name}
+          problemCount={findings.length}
+          fixProblems={aiDialog.fixProblems}
+          fileName={linkedFile ? fileNameOf(linkedFile.path) : null}
+          changesOf={changesOf}
+          onCopy={(request, withProblems) => void copyChangeRequest(request, withProblems)}
+          onOpenFile={async () => (await openMapFile())?.text ?? null}
+          onApply={(map) => void applyAiAnswer(map)}
+          onClose={() => setAiDialog(null)}
+        />
+      ) : null}
+      {fileDialogOpen && selectedWorkflow ? (
+        <FileLinkDialog
+          mapName={selectedWorkflow.name}
+          path={linkedFile?.path ?? null}
+          state={fileState}
+          onChoose={chooseLinkedFile}
+          onCreate={createLinkedFile}
+          onLink={linkFile}
+          onUnlink={() => void unlinkFile()}
+          onClose={() => setFileDialogOpen(false)}
+        />
+      ) : null}
+      {transferDialog === "import" ? (
+        <Dialog title="Import a map" className="dialog-wide" onClose={closeImport}>
           <p className="hint">
-            Workflows import and export as JSON. Export the current workflow, then paste JSON of the same shape to import it
-            (node positions are preserved).
+            Let an AI write the map: copy the instructions, add what you want mapped (such as "save a bill"), then open the
+            JSON it gives you.
           </p>
-          <details className="import-json-help">
-            <summary>JSON shape</summary>
-            <pre className="import-json-example">{`{
-  "name": "My workflow",
-  "description": "",
-  "containers": [
-    { "id": "start", "title": "START", "containerType": "step", "color": "green", "x": 56, "y": 56 }
-  ],
-  "connections": [
-    { "from": "start", "to": "start", "controlFlowType": "THEN" }
-  ],
-  "mergeNodes": [],
-  "variables": [],
-  "parameterMappings": []
-}`}</pre>
-          </details>
-          <label>
-            Import JSON
-            <textarea
-              value={importText}
-              onChange={(event) => setImportText(event.target.value)}
-              placeholder="Paste workflow JSON here..."
-            />
-          </label>
           <div className="actions">
-            <Button variant="primary" onClick={() => void runImport()} disabled={!selectedProjectId || !importText.trim()}>
-              Import JSON
+            <Button
+              onClick={async () => {
+                const file = await openMapFile();
+                if (file) {
+                  setImportText(file.text);
+                  setImportPath(file.path);
+                }
+              }}
+            >
+              Open JSON file
             </Button>
-            <Button variant="secondary" onClick={() => void runWorkflowExport()} disabled={!selectedWorkflowId}>
-              Export Workflow JSON
+            <Button onClick={() => void copyAiInstructions()}>Copy AI instructions</Button>
+            <Button
+              onClick={() => {
+                setImportText(JSON.stringify(EXAMPLE_FUNCTION_MAP, null, 2));
+                setImportPath(null);
+              }}
+            >
+              Load example
             </Button>
           </div>
           <label>
-            Export output (JSON)
-            <textarea value={exportText} onChange={(event) => setExportText(event.target.value)} readOnly />
+            Map as JSON
+            <textarea
+              className="code-field"
+              spellCheck={false}
+              value={importText}
+              onChange={(event) => setImportText(event.target.value)}
+              placeholder="Open a file or paste the JSON here"
+            />
           </label>
+          {importCheck?.ok ? (
+            <p role="status">
+              Ready: "{importCheck.map.name}" with {importCheck.map.containers.length} steps and{" "}
+              {importCheck.map.connections.length} connections.
+            </p>
+          ) : null}
+          {importCheck && !importCheck.ok ? <ProblemList problems={importCheck.problems} action="importing" /> : null}
+          {importPath ? (
+            <label className="check-field">
+              <input type="checkbox" checked={linkOnImport} onChange={(event) => setLinkOnImport(event.target.checked)} />
+              {`Keep linked to ${fileNameOf(importPath)}: a change in the file or in the map shows up in the other`}
+            </label>
+          ) : null}
+          {selectedWorkflow ? (
+            <label className="check-field">
+              <input type="checkbox" checked={replaceOnImport} onChange={(event) => setReplaceOnImport(event.target.checked)} />
+              Replace "{selectedWorkflow.name}" instead of adding a new map (you can undo this)
+            </label>
+          ) : null}
+          <div className="actions actions-end">
+            <Button onClick={closeImport}>Cancel</Button>
+            <Button variant="primary" onClick={() => void runImport()} disabled={!selectedProjectId || !importCheck?.ok}>
+              {replaceOnImport && selectedWorkflow ? "Replace map" : "Import map"}
+            </Button>
+          </div>
+        </Dialog>
+      ) : null}
+      {transferDialog === "export" ? (
+        <Dialog title={`Export "${selectedWorkflow?.name ?? ""}"`} className="dialog-wide" onClose={() => setTransferDialog(null)}>
+          <label>
+            Map as JSON
+            <textarea className="code-field" value={exportText} readOnly />
+          </label>
+          <div className="actions actions-end">
+            <Button onClick={() => setTransferDialog(null)}>Close</Button>
+            <Button onClick={() => void saveMapFile()} disabled={!exportText}>
+              Save as file
+            </Button>
+            <Button variant="primary" onClick={() => void copyExport()} disabled={!exportText}>
+              Copy JSON
+            </Button>
+          </div>
         </Dialog>
       ) : null}
 
@@ -5312,46 +3861,30 @@ export default function App() {
         <div className="toast-stack" role="region" aria-label="Notifications">
           <div className={`toast ${notice.kind}`} role={notice.kind === "error" ? "alert" : "status"} aria-live={notice.kind === "error" ? "assertive" : "polite"}>
             <span>{notice.message}</span>
-            <Button variant="unstyled" className="toast-close" aria-label="Close notification" onClick={() => setNotice(null)}>
-              ×
-            </Button>
+            <Button variant="quiet" icon="close" aria-label="Close message" onClick={() => setNotice(null)} />
           </div>
         </div>
       ) : null}
       {contextMenu ? (
         <div
           ref={contextMenuRef}
-          className="context-menu"
+          className="menu menu-fixed"
           style={contextMenuStyle}
           role="menu"
-          aria-label={`${contextMenu.kind} actions`}
+          aria-label={contextMenu.kind === "container" ? "Step actions" : "Connection actions"}
           onKeyDown={handleContextMenuKeyDown}
         >
           {contextMenu.kind === "container" ? (
             <>
-              <Button
-                variant="ghost"
-                role="menuitem"
+              <MenuItem
                 onClick={() => {
                   closeContextMenu(false);
-                  openPanelCreateModal();
-                }}
-              >
-                Add Container
-              </Button>
-              <Button
-                variant="ghost"
-                role="menuitem"
-                onClick={() => {
-                  closeContextMenu(false);
-                  openConnectionCreateModal();
+                  startConnect(contextMenu.targetId);
                 }}
               >
                 Connect
-              </Button>
-              <Button
-                variant="ghost"
-                role="menuitem"
+              </MenuItem>
+              <MenuItem
                 onClick={() => {
                   closeContextMenu(false);
                   void duplicateContainer(contextMenu.targetId);
@@ -5359,10 +3892,9 @@ export default function App() {
                 disabled={contextMenuContainerIsStart}
               >
                 Duplicate
-              </Button>
-              <Button
-                variant="danger"
-                role="menuitem"
+              </MenuItem>
+              <MenuItem
+                danger
                 onClick={() => {
                   closeContextMenu(false);
                   void removeContainer(contextMenu.targetId);
@@ -5370,30 +3902,27 @@ export default function App() {
                 disabled={contextMenuContainerIsStart}
               >
                 Delete
-              </Button>
+              </MenuItem>
             </>
           ) : (
             <>
-              <Button
-                variant="ghost"
-                role="menuitem"
+              <MenuItem
                 onClick={() => {
                   closeContextMenu(false);
-                  openEditConnectionModal(contextMenu.targetId);
+                  void leaveStep(() => selectConnection(contextMenu.targetId));
                 }}
               >
-                Show in Panel
-              </Button>
-              <Button
-                variant="danger"
-                role="menuitem"
+                Edit
+              </MenuItem>
+              <MenuItem
+                danger
                 onClick={() => {
                   closeContextMenu(false);
                   void deleteConnection(contextMenu.targetId);
                 }}
               >
                 Delete
-              </Button>
+              </MenuItem>
             </>
           )}
         </div>
@@ -5402,121 +3931,185 @@ export default function App() {
         <ProjectHubView
           projects={snapshot.projects}
           workflows={snapshot.workflows}
-          selectedProjectId={selectedProjectId}
-          totalProjectCount={totalProjectCount}
-          totalWorkflowCount={totalWorkflowCount}
-          totalContainerCount={totalContainerCount}
-          onboardingVisible={!onboardingSkipped}
-          onboardingSteps={onboardingSteps}
+          containers={snapshot.containers}
           onCreateProject={() => openProjectModal("create")}
-          onCreateProjectFromTemplate={() => {
-            openProjectModal("create");
-            setProjectTemplateId("approval");
-          }}
-          onSkipOnboarding={() => {
-            localStorage.setItem("onboardingSkipped", "1");
-            setOnboardingSkipped(true);
-          }}
           onOpenProject={openProjectById}
           onEditProject={(project) => {
             setSelectedProjectId(project.id);
             openProjectModal("edit", project);
           }}
           onDeleteProject={(project) => void beginDeleteProject(project.id, project.name)}
+          onSettings={() => setSettingsOpen(true)}
         />
       ) : (
-        <WorkflowEditorView
-          layoutClass={layoutClass}
-          leftCollapsed={leftCollapsed}
-          rightCollapsed={rightCollapsed}
-          mobilePanel={mobilePanel}
-          openSections={openSections}
-          selectedWorkflow={selectedWorkflow}
-          selectedWorkflowId={selectedWorkflowId}
-          selectedContainerId={selectedContainerId}
-          selectedProjectId={selectedProjectId}
-          workflowsInProject={workflowsInProject}
-          containersInWorkflow={containersInWorkflow}
-          containerDraft={containerDraft}
-          positionedNodes={positionedNodes}
-          nodePositionOverrides={nodePositionOverrides}
-          canvasStageSize={canvasStageSize}
-          visibleContainerCount={visibleContainerCount}
-          childMap={childMap}
-          collapsedContainerIds={collapsedContainerIds}
-          canvasScaleStyle={canvasScaleStyle}
-          canvasViewportRef={canvasViewportRef}
-          stageRef={stageRef}
-          nodeRefs={nodeRefs}
-          canvasEdges={canvasEdges}
-          canvasMergeJunctions={canvasMergeJunctions}
-          miniMapNodes={miniMapNodes}
-          miniMapViewport={miniMapViewport}
-          miniMapVisible={miniMapVisible}
-          connectionDragPreview={connectionDragPreview}
-          hoveredConnectionId={hoveredConnectionId}
-          isStartContainerSelected={isStartContainerSelected}
-          containerTypes={CONTAINER_TYPES}
-          flowControlTypes={FLOW_CONTROL_TYPES}
-          stepContainerTypes={STEP_CONTAINER_TYPES}
-          flowNodeLabels={FLOW_NODE_LABELS}
-          containerColors={CONTAINER_COLORS}
-          colorMeanings={COLOR_MEANINGS}
-          renderEdgePath={renderEdgePath}
-          setSelectedWorkflowId={setSelectedWorkflowId}
-          setWorkflowName={setWorkflowName}
-          setWorkflowDescription={setWorkflowDescription}
-          workflowName={workflowName}
-          workflowDescription={workflowDescription}
-          setContainerDraft={setContainerDraft}
-          onToggleLeftCollapsed={() => setLeftCollapsed((old) => !old)}
-          onToggleRightCollapsed={() => setRightCollapsed((old) => !old)}
-          onMobilePanelChange={setMobilePanel}
-          onUpsertWorkflow={() => void upsertWorkflow()}
-          onRemoveWorkflow={() => void removeWorkflow()}
-          onToggleSection={toggleSection}
-          onUpsertContainer={() => void upsertContainer()}
-          onRemoveContainer={() => void removeContainer()}
-          onDeleteConnection={(connectionId) => void deleteConnection(connectionId)}
-          onConnectionHoverChange={setHoveredConnectionId}
-          onDuplicateContainer={() => void duplicateContainer()}
-          onToggleCollapse={toggleCollapse}
-          onOpenContainerContextMenu={openContainerContextMenu}
-          onOpenConnectionContextMenu={openConnectionContextMenu}
-          onStartConnectionDrag={startConnectionDrag}
-          onStartNodeDrag={startNodeDrag}
-          onNodeClick={handleNodeClick}
-          onCreateNodeAtPosition={createNodeAtPosition}
-          onAutoArrange={autoArrangeCanvas}
-          onUpdateConnectionDrag={updateConnectionDrag}
-          onCompleteConnectionDrag={(targetContainerId) => void completeConnectionDrag(targetContainerId)}
-          isConnectionTargetValid={isConnectionTargetValid}
-          onOpenCreateWorkflowModal={openWorkflowCreateModal}
-          onOpenCreatePanelModal={openPanelCreateModal}
-          onOpenCreateConnectionModal={openConnectionCreateModal}
-          onToggleMiniMap={() => setMiniMapVisible((old) => !old)}
-          onMiniMapPan={panCanvasFromMiniMap}
-          onStartCanvasPan={startCanvasPan}
-          canUndo={undoCount > 0}
-          canRedo={redoCount > 0}
-          onUndo={() => void undoLastCommand()}
-          onRedo={() => void redoLastCommand()}
-          onFitToView={fitCanvasToView}
-          zoomPercent={zoomPercent}
-          onZoomIn={() => setZoomPercent((prev) => Math.min(200, prev + 10))}
-          onZoomOut={() => setZoomPercent((prev) => Math.max(40, prev - 10))}
-          saveState={saveState}
-          lastSavedAt={lastSavedAt}
-        />
+        <>
+          <EditorHeader
+            projectName={selectedProject?.name ?? ""}
+            selectedWorkflow={selectedWorkflow}
+            workflows={workflowsInProject}
+            saveState={saveState}
+            canRetrySave={Boolean(autosaveRetryRef.current)}
+            previousMapName={previousMap?.name ?? null}
+            filePath={linkedFile?.path ?? null}
+            fileState={fileState}
+            findings={findings}
+            checkOpen={checkOpen && !mapUpdate}
+            onBackToMap={() =>
+              void leaveStep(() => {
+                selectStep("");
+                setMapTrail((old) => old.slice(0, -1));
+                setSelectedWorkflowId(previousMap?.id ?? selectedWorkflowId);
+              })
+            }
+            onFileLink={() => void leaveStep(() => setFileDialogOpen(true))}
+            onToggleCheck={() => {
+              setCheckOpen(!checkOpen || mapUpdate != null);
+              setMapUpdate(null);
+            }}
+            onChangeWithAi={() => void leaveStep(() => setAiDialog({ fixProblems: false }))}
+            onSettings={() => setSettingsOpen(true)}
+            onBack={() =>
+              void leaveStep(() => {
+                selectStep("");
+                setMapTrail([]);
+                setView("projects");
+              })
+            }
+            onSelectWorkflow={(workflowId) =>
+              void leaveStep(() => {
+                selectStep("");
+                setMapTrail([]);
+                setSelectedWorkflowId(workflowId);
+              })
+            }
+            onCreateWorkflow={() => void leaveStep(openWorkflowCreateModal)}
+            onRenameWorkflow={openWorkflowRenameModal}
+            onDeleteWorkflow={() => void removeWorkflow()}
+            onRetrySave={() => void retryAutosave()}
+            onExport={openExportDialog}
+            onImport={() => void leaveStep(() => setTransferDialog("import"))}
+          />
+          <WorkflowEditorView
+            selectedWorkflow={selectedWorkflow}
+            selectedStep={selectedContainer}
+            isStartSelected={isStartContainerSelected}
+            newStepId={newStepId}
+            stepIsDirty={stepIsDirty}
+            containersInWorkflow={containersInWorkflow}
+            containerDraft={containerDraft}
+            setContainerDraft={setContainerDraft}
+            positionedNodes={positionedNodes}
+            nodePositionOverrides={nodePositionOverrides}
+            canvasStageSize={canvasStageSize}
+            childMap={childMap}
+            collapsedContainerIds={collapsedContainerIds}
+            canvasScaleStyle={canvasScaleStyle}
+            canvasViewportRef={canvasViewportRef}
+            stageRef={stageRef}
+            bottomBarRef={bottomBarRef}
+            nodeRefs={nodeRefs}
+            canvasEdges={canvasEdges}
+            canvasMergeJunctions={canvasMergeJunctions}
+            miniMapNodes={miniMapNodes}
+            miniMapViewport={miniMapViewport}
+            miniMapVisible={miniMapVisible}
+            connectionDragPreview={connectionDragPreview}
+            hoveredConnectionId={hoveredConnectionId}
+            selectedConnection={selectedConnection}
+            connectionIsDirty={connectionIsDirty}
+            connectionDraft={connectionDraft}
+            setConnectionDraft={setConnectionDraft}
+            connectionTypes={CONTROL_FLOW_TYPES}
+            connectionTypeLabels={CONNECTION_TYPE_LABELS}
+            isConnectionTypeAllowed={(type) =>
+              selectedConnection != null &&
+              getConnectionValidationError(
+                selectedConnection.fromContainerId,
+                selectedConnection.toContainerId,
+                type,
+                selectedConnection.id,
+              ) == null
+            }
+            connectFrom={connectFromId ? containerById.get(connectFromId) ?? null : null}
+            flowControlTypes={FLOW_CONTROL_TYPES}
+            stepContainerTypes={STEP_CONTAINER_TYPES}
+            flowNodeLabels={FLOW_NODE_LABELS}
+            colorForType={COLOR_BY_TYPE}
+            containerColors={CONTAINER_COLORS}
+            colorMeanings={COLOR_MEANINGS}
+            otherMaps={workflowsInProject.filter((workflow) => workflow.id !== selectedWorkflowId).map((workflow) => workflow.name)}
+            findingByStep={findingByStep}
+            changedSteps={mapMarks.steps}
+            changedConnections={mapMarks.connectionIds}
+            onOpenMap={openLinkedMap}
+            onShowFinding={showFinding}
+            sidePanel={
+              !selectedWorkflow ? null : mapUpdate ? (
+                <ChangesPanel
+                  title={mapUpdate.title}
+                  changes={mapUpdate.changes}
+                  canUndo={undoCount > 0}
+                  onShow={showChange}
+                  onUndo={() => void undoLastCommand()}
+                  onClose={() => setMapUpdate(null)}
+                />
+              ) : checkOpen ? (
+                <CheckPanel
+                  findings={findings}
+                  onShow={showFinding}
+                  onFixWithAi={() => void leaveStep(() => setAiDialog({ fixProblems: true }))}
+                  onClose={() => setCheckOpen(false)}
+                />
+              ) : null
+            }
+            onCreateWorkflow={openWorkflowCreateModal}
+            onImport={() => setTransferDialog("import")}
+            onAddStep={(type) => void addStep(type)}
+            onSaveStep={() => void saveStep()}
+            onDeleteStep={() => void removeContainer()}
+            onDuplicateStep={() => void leaveStep(() => void duplicateContainer())}
+            onCloseStep={() => void leaveStep(() => selectStep(""))}
+            onStartConnect={() => startConnect()}
+            onCancelConnect={() => setConnectFromId(null)}
+            onSelectConnection={(connectionId) => {
+              setConnectFromId(null);
+              void leaveStep(() => selectConnection(connectionId));
+            }}
+            onSaveConnection={() => void saveConnection()}
+            onDeleteConnection={(connectionId) => void deleteConnection(connectionId)}
+            onConnectionHoverChange={setHoveredConnectionId}
+            onToggleCollapse={toggleCollapse}
+            onOpenContainerContextMenu={openContainerContextMenu}
+            onOpenConnectionContextMenu={openConnectionContextMenu}
+            onStartConnectionDrag={startConnectionDrag}
+            onStartNodeDrag={startNodeDrag}
+            onNodeClick={handleNodeClick}
+            onAutoArrange={() => void autoArrangeCanvas()}
+            onUpdateConnectionDrag={updateConnectionDrag}
+            onCompleteConnectionDrag={(targetContainerId) => void completeConnectionDrag(targetContainerId)}
+            isConnectionTargetValid={isConnectionTargetValid}
+            onToggleMiniMap={() => setMiniMapVisible((old) => !old)}
+            onMiniMapPan={panCanvasFromMiniMap}
+            onStartCanvasPan={startCanvasPan}
+            canUndo={undoCount > 0}
+            canRedo={redoCount > 0}
+            onUndo={() => void undoLastCommand()}
+            onRedo={() => void redoLastCommand()}
+            onFitToView={() => fitCanvasToView()}
+            zoomPercent={zoomPercent}
+            onZoomIn={() => setZoomPercent((prev) => Math.min(200, prev + 10))}
+            onZoomOut={() => setZoomPercent((prev) => Math.max(40, prev - 10))}
+          />
+        </>
       )}
       {commandPaletteOpen ? (
-        <Dialog title="Command Palette" className="command-palette-modal" onClose={() => setCommandPaletteOpen(false)}>
+        <Dialog title="Find an action" onClose={() => setCommandPaletteOpen(false)}>
           <label>
-            Search Actions
+            Search
             <input
               autoFocus
               value={commandQuery}
-              placeholder="Create container, run simulation, validation..."
+              placeholder="Add step, import, fit"
               onChange={(event) => setCommandQuery(event.target.value)}
             />
           </label>
@@ -5524,7 +4117,7 @@ export default function App() {
             {filteredCommands.map((command) => (
               <li key={command.id}>
                 <Button
-                  variant="unstyled"
+                  variant="quiet"
                   className="command-item"
                   disabled={command.disabled}
                   onClick={() => runCommand(command)}
@@ -5539,7 +4132,7 @@ export default function App() {
         </Dialog>
       ) : null}
       {projectModal ? (
-        <Dialog title={projectModal.mode === "create" ? "Create Project" : "Edit Project"} className="project-modal" onClose={() => setProjectModal(null)}>
+        <Dialog title={projectModal.mode === "create" ? "New project" : "Edit project"} onClose={() => setProjectModal(null)}>
           <label>
             Name
             <input value={projectName} onChange={(event) => setProjectName(event.target.value)} />
@@ -5550,21 +4143,21 @@ export default function App() {
           </label>
           {projectModal.mode === "create" ? (
             <label>
-              Starter Template
+              Start with
               <select
                 value={projectTemplateId}
                 onChange={(event) => setProjectTemplateId(event.target.value as StarterTemplateId)}
               >
                 {STARTER_TEMPLATES.map((template) => (
                   <option key={template.id} value={template.id}>
-                    {template.name} - {template.description}
+                    {template.name}
                   </option>
                 ))}
               </select>
             </label>
           ) : null}
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setProjectModal(null)}>
+          <div className="actions actions-end">
+            <Button onClick={() => setProjectModal(null)}>
               Cancel
             </Button>
             <Button variant="primary" onClick={() => void saveProjectModal()}>
@@ -5574,7 +4167,7 @@ export default function App() {
         </Dialog>
       ) : null}
       {workflowCreateModal ? (
-        <Dialog title="Create Workflow" className="project-modal" onClose={() => setWorkflowCreateModal(null)}>
+        <Dialog title={workflowCreateModal.id ? "Rename map" : "New map"} onClose={() => setWorkflowCreateModal(null)}>
           <label>
             Name
             <input
@@ -5593,88 +4186,12 @@ export default function App() {
               }
             />
           </label>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setWorkflowCreateModal(null)}>
+          <div className="actions actions-end">
+            <Button onClick={() => setWorkflowCreateModal(null)}>
               Cancel
             </Button>
             <Button variant="primary" onClick={() => void submitWorkflowCreateModal()}>
-              Create Workflow
-            </Button>
-          </div>
-        </Dialog>
-      ) : null}
-      {panelCreateModal ? (
-        <Dialog title="Create Panel" className="project-modal" onClose={() => setPanelCreateModal(null)}>
-          <label>
-            Title
-            <input
-              value={panelCreateModal.title}
-              onChange={(event) => setPanelCreateModal((old) => (old ? { ...old, title: event.target.value } : null))}
-            />
-          </label>
-          <label>
-            Description
-            <textarea
-              value={panelCreateModal.description}
-              onChange={(event) =>
-                setPanelCreateModal((old) => (old ? { ...old, description: event.target.value } : null))
-              }
-            />
-          </label>
-          <label>
-            Type
-            <select
-              value={panelCreateModal.containerType}
-              onChange={(event) =>
-                setPanelCreateModal((old) =>
-                  old ? { ...old, containerType: event.target.value as ContainerType } : null,
-                )
-              }
-            >
-              {CONTAINER_TYPES.map((typeValue) => (
-                <option key={typeValue} value={typeValue}>
-                  {FLOW_NODE_LABELS[typeValue]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Color
-            <select
-              value={panelCreateModal.color}
-              onChange={(event) =>
-                setPanelCreateModal((old) => (old ? { ...old, color: event.target.value as ContainerColor } : null))
-              }
-            >
-              {CONTAINER_COLORS.map((colorValue) => (
-                <option key={colorValue} value={colorValue}>
-                  {colorValue} - {COLOR_MEANINGS[colorValue]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Parent Container
-            <select
-              value={panelCreateModal.parentContainerId ?? ""}
-              onChange={(event) =>
-                setPanelCreateModal((old) => (old ? { ...old, parentContainerId: event.target.value || null } : null))
-              }
-            >
-              <option value="">None (root)</option>
-              {containersInWorkflow.map((container) => (
-                <option key={container.id} value={container.id}>
-                  {container.title}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setPanelCreateModal(null)}>
-              Cancel
-            </Button>
-            <Button variant="primary" onClick={() => void submitPanelCreateModal()}>
-              Create Panel
+              {workflowCreateModal.id ? "Save" : "Create"}
             </Button>
           </div>
         </Dialog>
@@ -5682,7 +4199,7 @@ export default function App() {
       {mergeNodeModal ? (
         <Dialog
           title={mergeNodeModal.id ? "Edit Merge Node" : "Create Merge Node"}
-          className="project-modal"
+          className="dialog-wide"
           onClose={() => setMergeNodeModal(null)}
         >
           <label>
@@ -5723,8 +4240,8 @@ export default function App() {
               onChange={(event) => setMergeNodeModal((old) => (old ? { ...old, label: event.target.value } : null))}
             />
           </label>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setMergeNodeModal(null)}>
+          <div className="actions actions-end">
+            <Button onClick={() => setMergeNodeModal(null)}>
               Cancel
             </Button>
             <Button variant="primary" onClick={() => void submitMergeNodeModal()}>
@@ -5733,315 +4250,10 @@ export default function App() {
           </div>
         </Dialog>
       ) : null}
-      {subflowCallModal ? (
-        <Dialog
-          title={subflowCallModal.id ? "Edit Subflow Call" : "Create Subflow Call"}
-          className="project-modal"
-          onClose={() => setSubflowCallModal(null)}
-        >
-          <label>
-            Source Container
-            <select
-              value={subflowCallModal.sourceContainerId}
-              onChange={(event) =>
-                setSubflowCallModal((old) => (old ? { ...old, sourceContainerId: event.target.value } : null))
-              }
-            >
-              <option value="">Choose source</option>
-              {containersInWorkflow.map((container) => (
-                <option key={container.id} value={container.id}>
-                  {container.title}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Target Workflow
-            <select
-              value={subflowCallModal.targetWorkflowId}
-              onChange={(event) =>
-                setSubflowCallModal((old) => (old ? { ...old, targetWorkflowId: event.target.value } : null))
-              }
-            >
-              <option value="">Choose target workflow</option>
-              {snapshot.workflows
-                .filter((workflow) => workflow.id !== selectedWorkflowId)
-                .map((workflow) => (
-                  <option key={workflow.id} value={workflow.id}>
-                    {workflow.name}
-                  </option>
-                ))}
-            </select>
-          </label>
-          <label>
-            Provided Inputs (comma-separated)
-            <input
-              value={subflowCallModal.providedInputsText}
-              onChange={(event) =>
-                setSubflowCallModal((old) => (old ? { ...old, providedInputsText: event.target.value } : null))
-              }
-            />
-          </label>
-          <label>
-            Expected Outputs (comma-separated)
-            <input
-              value={subflowCallModal.expectedOutputsText}
-              onChange={(event) =>
-                setSubflowCallModal((old) => (old ? { ...old, expectedOutputsText: event.target.value } : null))
-              }
-            />
-          </label>
-          <label>
-            Label (optional)
-            <input
-              value={subflowCallModal.label}
-              onChange={(event) => setSubflowCallModal((old) => (old ? { ...old, label: event.target.value } : null))}
-            />
-          </label>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setSubflowCallModal(null)}>
-              Cancel
-            </Button>
-            <Button variant="primary" onClick={() => void submitSubflowCallModal()}>
-              {subflowCallModal.id ? "Save Subflow Call" : "Create Subflow Call"}
-            </Button>
-          </div>
-        </Dialog>
-      ) : null}
-      {variableModal ? (
-        <Dialog
-          title={variableModal.id ? "Edit Variable" : "Create Variable"}
-          className="project-modal"
-          onClose={() => setVariableModal(null)}
-        >
-          {!variableModal.id ? (
-            <label>
-              Scope
-              <select
-                value={variableModal.scope}
-                onChange={(event) =>
-                  setVariableModal((old) =>
-                    old ? { ...old, scope: event.target.value as VariableScope } : null,
-                  )
-                }
-              >
-                <option value="global">Global (project)</option>
-                <option value="workflow">Workflow</option>
-                <option value="step">Step</option>
-                <option value="subflow-call">Subflow call</option>
-              </select>
-            </label>
-          ) : (
-            <p className="hint">{`Scope: ${variableModal.scope}`}</p>
-          )}
-          {variableModal.scope === "step" && !variableModal.id ? (
-            <label>
-              Step Container
-              <select
-                value={variableModal.containerId}
-                onChange={(event) =>
-                  setVariableModal((old) => (old ? { ...old, containerId: event.target.value } : null))
-                }
-              >
-                <option value="">Choose container</option>
-                {containersInWorkflow.map((container) => (
-                  <option key={container.id} value={container.id}>
-                    {container.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          {variableModal.scope === "subflow-call" && !variableModal.id ? (
-            <label>
-              Subflow Call
-              <select
-                value={variableModal.subflowCallId}
-                onChange={(event) =>
-                  setVariableModal((old) => (old ? { ...old, subflowCallId: event.target.value } : null))
-                }
-              >
-                <option value="">Choose subflow call</option>
-                {subflowCallsInWorkflow.map((subflowCall) => {
-                  const sourceTitle =
-                    containersInWorkflow.find((container) => container.id === subflowCall.sourceContainerId)?.title ??
-                    "Unknown";
-                  return (
-                    <option key={subflowCall.id} value={subflowCall.id}>
-                      {sourceTitle}
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
-          ) : null}
-          <label>
-            Name
-            <input
-              value={variableModal.name}
-              onChange={(event) => setVariableModal((old) => (old ? { ...old, name: event.target.value } : null))}
-            />
-          </label>
-          <label>
-            Type
-            <select
-              value={variableModal.variableType}
-              onChange={(event) =>
-                setVariableModal((old) =>
-                  old ? { ...old, variableType: event.target.value as VariableType } : null,
-                )
-              }
-            >
-              <option value="string">string</option>
-              <option value="number">number</option>
-              <option value="boolean">boolean</option>
-            </select>
-          </label>
-          <label>
-            Default Value
-            <input
-              value={variableModal.defaultValue}
-              onChange={(event) =>
-                setVariableModal((old) => (old ? { ...old, defaultValue: event.target.value } : null))
-              }
-            />
-          </label>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setVariableModal(null)}>
-              Cancel
-            </Button>
-            <Button variant="primary" onClick={() => void submitVariableModal()}>
-              {variableModal.id ? "Save Variable" : "Create Variable"}
-            </Button>
-          </div>
-        </Dialog>
-      ) : null}
-      {mappingModal ? (
-        <Dialog
-          title={mappingModal.id ? "Edit Parameter Mapping" : "Create Parameter Mapping"}
-          className="project-modal"
-          onClose={() => setMappingModal(null)}
-        >
-          <p className="hint">
-            {mappingModal.targetType === "container"
-              ? "Maps a context key to an expression when this step runs."
-              : "Maps context keys before entering the subflow target."}
-          </p>
-          <label>
-            Context Key
-            <input
-              value={mappingModal.mapKey}
-              onChange={(event) => setMappingModal((old) => (old ? { ...old, mapKey: event.target.value } : null))}
-            />
-          </label>
-          <label>
-            Expression
-            <input
-              value={mappingModal.mapValue}
-              onChange={(event) => setMappingModal((old) => (old ? { ...old, mapValue: event.target.value } : null))}
-              placeholder="42, 'ok', status == 'ok', or retry_count"
-            />
-          </label>
-          {visibleVariableNames.length > 0 ? (
-            <p className="hint">{`Visible variables: ${visibleVariableNames.join(", ")}`}</p>
-          ) : null}
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setMappingModal(null)}>
-              Cancel
-            </Button>
-            <Button variant="primary" onClick={() => void submitMappingModal()}>
-              {mappingModal.id ? "Save Mapping" : "Create Mapping"}
-            </Button>
-          </div>
-        </Dialog>
-      ) : null}
-      {testScenarioModal ? (
-        <Dialog
-          title={testScenarioModal.id ? "Edit Test Scenario" : "Create Test Scenario"}
-          className="project-modal"
-          onClose={() => setTestScenarioModal(null)}
-        >
-          <label>
-            Name
-            <input
-              value={testScenarioModal.name}
-              onChange={(event) => setTestScenarioModal((old) => (old ? { ...old, name: event.target.value } : null))}
-            />
-          </label>
-          <label>
-            Description
-            <textarea
-              value={testScenarioModal.description}
-              onChange={(event) =>
-                setTestScenarioModal((old) => (old ? { ...old, description: event.target.value } : null))
-              }
-            />
-          </label>
-          <label>
-            Branch Policy
-            <select
-              value={testScenarioModal.decisionPolicy}
-              onChange={(event) =>
-                setTestScenarioModal((old) =>
-                  old ? { ...old, decisionPolicy: event.target.value as SimulationDecisionPolicy } : null,
-                )
-              }
-            >
-              <option value="first">First path</option>
-              <option value="last">Last path</option>
-            </select>
-          </label>
-          <label>
-            Max Steps
-            <input
-              type="number"
-              min={1}
-              max={5000}
-              value={testScenarioModal.maxSteps}
-              onChange={(event) =>
-                setTestScenarioModal((old) =>
-                  old ? { ...old, maxSteps: Math.max(1, Math.min(5000, Number(event.target.value) || 1)) } : null,
-                )
-              }
-            />
-          </label>
-          <label>
-            Input Payload (JSON)
-            <textarea
-              value={testScenarioModal.inputPayloadText}
-              onChange={(event) =>
-                setTestScenarioModal((old) => (old ? { ...old, inputPayloadText: event.target.value } : null))
-              }
-            />
-          </label>
-          <label>
-            Assertions (JSON)
-            <textarea
-              value={testScenarioModal.assertionsText}
-              onChange={(event) =>
-                setTestScenarioModal((old) => (old ? { ...old, assertionsText: event.target.value } : null))
-              }
-            />
-          </label>
-          <p className="hint">
-            Assertion types: no_validation_errors, validation_error, validation_warning, validation_finding,
-            visited_container, visited_connection, terminal_container, context_equals. context_equals requires
-            expectedValue; use null explicitly when null is expected.
-          </p>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setTestScenarioModal(null)}>
-              Cancel
-            </Button>
-            <Button variant="primary" onClick={() => void submitTestScenarioModal()}>
-              {testScenarioModal.id ? "Save Scenario" : "Create Scenario"}
-            </Button>
-          </div>
-        </Dialog>
-      ) : null}
       {commentModal ? (
         <Dialog
           title={commentModal.id ? "Edit Comment" : "Add Comment"}
-          className="project-modal"
+          className="dialog-wide"
           onClose={() => setCommentModal(null)}
         >
           <label>
@@ -6079,8 +4291,8 @@ export default function App() {
               onChange={(event) => setCommentModal((old) => (old ? { ...old, body: event.target.value } : null))}
             />
           </label>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setCommentModal(null)}>
+          <div className="actions actions-end">
+            <Button onClick={() => setCommentModal(null)}>
               Cancel
             </Button>
             <Button variant="primary" onClick={() => void submitCommentModal()}>
@@ -6089,43 +4301,43 @@ export default function App() {
           </div>
         </Dialog>
       ) : null}
+      {settingsOpen ? (
+        <SettingsDialog settings={settings} onChange={changeSettings} onClose={() => setSettingsOpen(false)} />
+      ) : null}
       {showShortcutHelp ? (
-        <Dialog title="Keyboard Shortcuts" className="shortcuts-modal" onClose={() => setShowShortcutHelp(false)}>
-          <ul className="inline-list shortcuts-list">
+        <Dialog title="Keyboard shortcuts" onClose={() => setShowShortcutHelp(false)}>
+          <ul className="shortcuts-list">
             <li><span>Ctrl+Z</span><span>Undo</span></li>
             <li><span>Ctrl+Shift+Z / Ctrl+Y</span><span>Redo</span></li>
-            <li><span>Ctrl+K</span><span>Open command palette</span></li>
-            <li><span>Ctrl+S</span><span>Sync state</span></li>
-            <li><span>N</span><span>New panel (container) modal</span></li>
-            <li><span>C</span><span>New connection modal</span></li>
-            <li><span>W</span><span>New workflow modal</span></li>
-            <li><span>M</span><span>Toggle mini-map</span></li>
-            <li><span>Arrow keys</span><span>Navigate containers</span></li>
-            <li><span>Delete</span><span>Delete selected container</span></li>
-            <li><span>Right-click node/edge</span><span>Open context actions</span></li>
-            <li><span>Shift+/</span><span>Open this shortcuts help</span></li>
+            <li><span>Ctrl+K</span><span>Find an action</span></li>
+            <li><span>Ctrl+S</span><span>Reload from the database</span></li>
+            <li><span>N</span><span>Add step</span></li>
+            <li><span>C</span><span>Connect the chosen step</span></li>
+            <li><span>W</span><span>New map</span></li>
+            <li><span>M</span><span>Show or hide the overview</span></li>
+            <li><span>Arrow keys</span><span>Go to the next or previous step</span></li>
+            <li><span>Delete</span><span>Delete the chosen step or connection</span></li>
+            <li><span>Right-click</span><span>Actions for a step or connection</span></li>
+            <li><span>Ctrl+mouse wheel</span><span>Zoom</span></li>
+            <li><span>Escape</span><span>Close the details</span></li>
+            <li><span>Ctrl+,</span><span>Settings</span></li>
+            <li><span>Shift+/</span><span>Show this list</span></li>
           </ul>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={() => setShowShortcutHelp(false)}>
+          <div className="actions actions-end">
+            <Button onClick={() => setShowShortcutHelp(false)}>
               Close
             </Button>
           </div>
         </Dialog>
       ) : null}
       {deleteDialog ? (
-        <Dialog title={`Delete ${deleteDialog.kind}: ${deleteDialog.name}`} className="delete-modal" onClose={closeDeleteDialog}>
-          <p className="hint delete-hint">{`Type ${deleteDialog.challenge.challengeCode} to confirm.`}</p>
-          <p className="hint delete-hint">{`Code expires in ${deleteDialog.challenge.expiresInSeconds} seconds.`}</p>
-          {deleteDialog.impactLines.length > 0 ? (
-            <ul className="inline-list">
-              {deleteDialog.impactLines.map((line) => (
-                <li key={line}>{line}</li>
-              ))}
-            </ul>
-          ) : null}
-          {deleteDialog.error ? <p className="notice error">{deleteDialog.error}</p> : null}
+        <Dialog title={`Delete "${deleteDialog.name}"`} onClose={closeDeleteDialog}>
+          <p>
+            {`This deletes the ${deleteDialog.kind === "workflow" ? "map" : "project"}`}
+            {deleteDialog.impactLines.length > 0 ? ` with ${deleteDialog.impactLines.join(", ")}` : ""} for good. You can't undo it.
+          </p>
           <label>
-            Confirmation code
+            {`Type ${deleteDialog.challenge.challengeCode} to confirm (valid for ${deleteDialog.challenge.expiresInSeconds} seconds)`}
             <input
               value={deleteDialog.inputCode}
               onChange={(event) =>
@@ -6133,8 +4345,9 @@ export default function App() {
               }
             />
           </label>
-          <div className="actions no-margin">
-            <Button variant="secondary" onClick={closeDeleteDialog}>
+          {deleteDialog.error ? <p className="error-text" role="alert">{deleteDialog.error}</p> : null}
+          <div className="actions actions-end">
+            <Button onClick={closeDeleteDialog}>
               Cancel
             </Button>
             <Button
@@ -6142,7 +4355,7 @@ export default function App() {
               disabled={deleteDialog.inputCode.trim() !== deleteDialog.challenge.challengeCode}
               onClick={() => void confirmDeleteDialog()}
             >
-              Confirm Delete
+              Delete
             </Button>
           </div>
         </Dialog>

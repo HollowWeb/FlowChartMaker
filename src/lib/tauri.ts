@@ -13,6 +13,7 @@ import type {
   FlowConnection,
   FlowContainer,
   ImportWorkflowResult,
+  MapFile,
   InsertContainerTemplateInput,
   MergeNode,
   MergeNodeInput,
@@ -20,21 +21,7 @@ import type {
   FlowComment,
   Project,
   ReuseWorkflowInput,
-  SubflowCall,
-  SubflowCallInput,
-  SubflowCallUpdateInput,
-  ParameterMapping,
-  ParameterMappingInput,
-  ParameterMappingUpdateInput,
-  WorkflowVariable,
-  WorkflowVariableInput,
-  WorkflowVariableUpdateInput,
   Workflow,
-  WorkflowContract,
-  WorkflowContractInput,
-  WorkflowTestScenario,
-  WorkflowTestScenarioInput,
-  WorkflowTestScenarioUpdateInput,
 } from "../types";
 
 export const api = {
@@ -73,27 +60,6 @@ export const api = {
   createComment: (input: CommentInput) => invoke<FlowComment>("create_comment", { input }),
   updateComment: (input: CommentUpdateInput) => invoke<FlowComment>("update_comment", { input }),
   deleteComment: (id: string) => invoke<void>("delete_comment", { id }),
-  upsertWorkflowContract: (input: WorkflowContractInput) =>
-    invoke<WorkflowContract>("upsert_workflow_contract", { input }),
-  deleteWorkflowContract: (workflowId: string) => invoke<void>("delete_workflow_contract", { workflowId }),
-  createSubflowCall: (input: SubflowCallInput) => invoke<SubflowCall>("create_subflow_call", { input }),
-  updateSubflowCall: (input: SubflowCallUpdateInput) => invoke<SubflowCall>("update_subflow_call", { input }),
-  deleteSubflowCall: (id: string) => invoke<void>("delete_subflow_call", { id }),
-  createWorkflowVariable: (input: WorkflowVariableInput) =>
-    invoke<WorkflowVariable>("create_workflow_variable", { input }),
-  updateWorkflowVariable: (input: WorkflowVariableUpdateInput) =>
-    invoke<WorkflowVariable>("update_workflow_variable", { input }),
-  deleteWorkflowVariable: (id: string) => invoke<void>("delete_workflow_variable", { id }),
-  createParameterMapping: (input: ParameterMappingInput) =>
-    invoke<ParameterMapping>("create_parameter_mapping", { input }),
-  updateParameterMapping: (input: ParameterMappingUpdateInput) =>
-    invoke<ParameterMapping>("update_parameter_mapping", { input }),
-  deleteParameterMapping: (id: string) => invoke<void>("delete_parameter_mapping", { id }),
-  createTestScenario: (input: WorkflowTestScenarioInput) =>
-    invoke<WorkflowTestScenario>("create_test_scenario", { input }),
-  updateTestScenario: (input: WorkflowTestScenarioUpdateInput) =>
-    invoke<WorkflowTestScenario>("update_test_scenario", { input }),
-  deleteTestScenario: (id: string) => invoke<void>("delete_test_scenario", { id }),
 
   saveContainerTemplate: (input: ContainerTemplateInput) =>
     invoke<ContainerTemplate>("save_container_template", { input }),
@@ -103,8 +69,18 @@ export const api = {
 
   exportWorkflowJson: (workflowId: string) =>
     invoke<string>("export_workflow_json", { workflowId }),
-  importWorkflowJson: (projectId: string, text: string) =>
-    invoke<ImportWorkflowResult>("import_workflow_json", { projectId, text }),
+  importWorkflowJson: (projectId: string, text: string, replaceWorkflowId: string | null = null) =>
+    invoke<ImportWorkflowResult>("import_workflow_json", { projectId, text, replaceWorkflowId }),
+  /** Gives nothing when the file is still the version with the known stamp. */
+  readMapFile: (path: string, knownStamp: string | null = null) =>
+    invoke<MapFile | null>("read_map_file", { path, knownStamp }),
+  /** Gives the new stamp, or nothing when the file has changed since the known stamp. */
+  writeMapFile: (path: string, text: string, knownStamp: string | null = null) =>
+    invoke<string | null>("write_map_file", { path, text, knownStamp }),
+  /** Asks the user for an existing file, or for a new one when a name is given. */
+  chooseMapFile: (newFileName: string | null = null) => invoke<string | null>("choose_map_file", { newFileName }),
+  setWorkflowFile: (workflowId: string, path: string | null, synced = "") =>
+    invoke<void>("set_workflow_file", { workflowId, path, synced }),
   reuseWorkflow: (input: ReuseWorkflowInput) =>
     invoke<Workflow>("reuse_workflow", { input }),
 };

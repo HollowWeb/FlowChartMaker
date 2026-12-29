@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
+import { Button } from "./Button";
 
 interface DialogProps {
   title: string;
@@ -28,8 +29,8 @@ export function Dialog({ title, className = "", onClose, children }: DialogProps
   useEffect(() => {
     const previousFocus = document.activeElement as HTMLElement | null;
     const root = containerRef.current;
-    const focusable = root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-    focusable?.[0]?.focus();
+    const focusable = Array.from(root?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR) ?? []);
+    (focusable.find((element) => !element.closest(".dialog-head")) ?? focusable[0])?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -64,16 +65,19 @@ export function Dialog({ title, className = "", onClose, children }: DialogProps
   }, []);
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
+    <div className="dialog-backdrop" onMouseDown={onClose}>
       <section
-        className={`modal-card ${className}`.trim()}
+        className={`dialog ${className}`.trim()}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         ref={containerRef}
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <h3 id={titleId}>{title}</h3>
+        <div className="dialog-head">
+          <h2 id={titleId}>{title}</h2>
+          <Button variant="quiet" icon="close" aria-label="Close" onClick={onClose} />
+        </div>
         {children}
       </section>
     </div>

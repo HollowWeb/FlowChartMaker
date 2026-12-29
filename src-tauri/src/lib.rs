@@ -3,34 +3,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 const MAX_NESTING_DEPTH: usize = 3;
 const ALLOWED_CONTAINER_TYPES: &[&str] = &[
   "step", "decision", "group", "input", "output", "external",
-  "split", "combine", "if_else", "multi_split", "end",
+  "split", "combine", "if_else", "multi_split", "end", "ai",
 ];
 const ALLOWED_COLORS: &[&str] = &["blue", "green", "yellow", "purple", "red", "orange", "gray"];
 const ALLOWED_CONTROL_FLOW: &[&str] = &["THEN", "AND", "OR", "XOR", "LOOP", "ERROR"];
 const ALLOWED_MERGE_LOGIC: &[&str] = &["AND", "OR", "XOR"];
 const ALLOWED_COMMENT_TARGETS: &[&str] = &["container", "connection"];
 const ALLOWED_COMMENT_STATUSES: &[&str] = &["open", "resolved"];
-const ALLOWED_VARIABLE_SCOPES: &[&str] = &["global", "workflow", "step", "subflow-call"];
-const ALLOWED_VARIABLE_TYPES: &[&str] = &["string", "number", "boolean"];
-const ALLOWED_PARAMETER_TARGET_TYPES: &[&str] = &["container", "subflow_call"];
-const ALLOWED_TEST_ASSERTIONS: &[&str] = &[
-  "visited_container",
-  "visited_connection",
-  "terminal_container",
-  "context_equals",
-  "no_validation_errors",
-  "validation_error",
-  "validation_warning",
-  "validation_finding",
-];
 
 struct AppDb {
   conn: Mutex<Connection>,
@@ -141,122 +130,21 @@ struct ContainerTemplate {
   updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The JSON file a map is kept in step with, and what both looked like when they last agreed.
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct WorkflowContract {
+struct WorkflowFile {
   workflow_id: String,
-  inputs: Vec<String>,
-  outputs: Vec<String>,
-  updated_at: String,
+  path: String,
+  synced: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SubflowCall {
-  id: String,
-  workflow_id: String,
-  source_container_id: String,
-  target_workflow_id: String,
-  provided_inputs: Vec<String>,
-  expected_outputs: Vec<String>,
-  label: Option<String>,
-  created_at: String,
-  updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkflowVariable {
-  id: String,
-  project_id: Option<String>,
-  workflow_id: Option<String>,
-  container_id: Option<String>,
-  subflow_call_id: Option<String>,
-  scope: String,
-  name: String,
-  variable_type: String,
-  default_value: String,
-  created_at: String,
-  updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ParameterMapping {
-  id: String,
-  workflow_id: String,
-  target_type: String,
-  target_id: String,
-  map_key: String,
-  map_value: String,
-  created_at: String,
-  updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TestScenarioAssertion {
-  id: String,
-  assertion_type: String,
-  target_id: Option<String>,
-  context_key: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  expected_value: Option<Value>,
-  validation_severity: Option<String>,
-  validation_code: Option<String>,
-  message: Option<String>,
-  #[serde(skip_serializing)]
-  expected_value_present: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TestScenarioAssertionWire {
-  id: String,
-  assertion_type: String,
-  target_id: Option<String>,
-  context_key: Option<String>,
-  expected_value: Option<Value>,
-  validation_severity: Option<String>,
-  validation_code: Option<String>,
-  message: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for TestScenarioAssertion {
-  fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-  where
-    D: serde::Deserializer<'de>,
-  {
-    let raw = Value::deserialize(deserializer)?;
-    let expected_value_present = raw.get("expectedValue").is_some();
-    let wire: TestScenarioAssertionWire = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
-    Ok(Self {
-      id: wire.id,
-      assertion_type: wire.assertion_type,
-      target_id: wire.target_id,
-      context_key: wire.context_key,
-      expected_value: wire.expected_value,
-      validation_severity: wire.validation_severity,
-      validation_code: wire.validation_code,
-      message: wire.message,
-      expected_value_present,
-    })
-  }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkflowTestScenario {
-  id: String,
-  workflow_id: String,
-  name: String,
-  description: String,
-  input_payload: Value,
-  decision_policy: String,
-  max_steps: i64,
-  assertions: Vec<TestScenarioAssertion>,
-  created_at: String,
-  updated_at: String,
+struct MapFile {
+  text: String,
+  /// Changes whenever the file is written.
+  stamp: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -270,11 +158,7 @@ struct AppStateSnapshot {
   comments: Vec<FlowComment>,
   import_sources: Vec<ImportSource>,
   container_templates: Vec<ContainerTemplate>,
-  workflow_contracts: Vec<WorkflowContract>,
-  subflow_calls: Vec<SubflowCall>,
-  workflow_variables: Vec<WorkflowVariable>,
-  parameter_mappings: Vec<ParameterMapping>,
-  test_scenarios: Vec<WorkflowTestScenario>,
+  workflow_files: Vec<WorkflowFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,100 +281,6 @@ struct InsertContainerTemplateInput {
   parent_container_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkflowContractInput {
-  workflow_id: String,
-  inputs: Vec<String>,
-  outputs: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubflowCallInput {
-  workflow_id: String,
-  source_container_id: String,
-  target_workflow_id: String,
-  provided_inputs: Vec<String>,
-  expected_outputs: Vec<String>,
-  label: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubflowCallUpdateInput {
-  id: String,
-  source_container_id: String,
-  target_workflow_id: String,
-  provided_inputs: Vec<String>,
-  expected_outputs: Vec<String>,
-  label: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkflowVariableInput {
-  project_id: Option<String>,
-  workflow_id: Option<String>,
-  container_id: Option<String>,
-  subflow_call_id: Option<String>,
-  scope: String,
-  name: String,
-  variable_type: String,
-  default_value: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkflowVariableUpdateInput {
-  id: String,
-  name: String,
-  variable_type: String,
-  default_value: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ParameterMappingInput {
-  workflow_id: String,
-  target_type: String,
-  target_id: String,
-  map_key: String,
-  map_value: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ParameterMappingUpdateInput {
-  id: String,
-  map_key: String,
-  map_value: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkflowTestScenarioInput {
-  workflow_id: String,
-  name: String,
-  description: Option<String>,
-  input_payload: Option<Value>,
-  decision_policy: Option<String>,
-  max_steps: Option<i64>,
-  assertions: Option<Vec<TestScenarioAssertion>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkflowTestScenarioUpdateInput {
-  id: String,
-  name: String,
-  description: Option<String>,
-  input_payload: Option<Value>,
-  decision_policy: Option<String>,
-  max_steps: Option<i64>,
-  assertions: Option<Vec<TestScenarioAssertion>>,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportWorkflowResult {
@@ -536,61 +326,6 @@ struct WorkflowExport {
   connections: Vec<ParsedConnection>,
   #[serde(default)]
   merge_nodes: Vec<ParsedMergeNode>,
-  #[serde(default)]
-  contract: Option<ParsedWorkflowContract>,
-  #[serde(default)]
-  subflow_calls: Vec<ParsedSubflowCall>,
-  #[serde(default)]
-  variables: Vec<ParsedVariable>,
-  #[serde(default)]
-  parameter_mappings: Vec<ParsedParameterMapping>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ParsedWorkflowContract {
-  #[serde(default)]
-  inputs: Vec<String>,
-  #[serde(default)]
-  outputs: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ParsedSubflowCall {
-  #[serde(default)]
-  id: Option<String>,
-  source: String,
-  target_workflow: String,
-  #[serde(default)]
-  provided_inputs: Vec<String>,
-  #[serde(default)]
-  expected_outputs: Vec<String>,
-  #[serde(default)]
-  label: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ParsedVariable {
-  scope: String,
-  name: String,
-  variable_type: String,
-  #[serde(default)]
-  default_value: String,
-  #[serde(default)]
-  container: Option<String>,
-  #[serde(default)]
-  subflow_call: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ParsedParameterMapping {
-  target_type: String,
-  target_id: String,
-  map_key: String,
-  map_value: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -617,6 +352,8 @@ struct ParsedContainer {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ParsedConnection {
+  #[serde(default)]
+  id: Option<String>,
   from: String,
   to: String,
   control_flow_type: String,
@@ -706,144 +443,6 @@ fn validate_comment_status(value: &str) -> Result<String, String> {
   }
 }
 
-fn validate_variable_scope(value: &str) -> Result<String, String> {
-  let normalized = value.trim().to_lowercase();
-  if ALLOWED_VARIABLE_SCOPES.contains(&normalized.as_str()) {
-    Ok(normalized)
-  } else {
-    Err(format!("Unsupported variable scope: {value}"))
-  }
-}
-
-fn validate_variable_type(value: &str) -> Result<String, String> {
-  let normalized = value.trim().to_lowercase();
-  if ALLOWED_VARIABLE_TYPES.contains(&normalized.as_str()) {
-    Ok(normalized)
-  } else {
-    Err(format!("Unsupported variable type: {value}"))
-  }
-}
-
-fn validate_parameter_target_type(value: &str) -> Result<String, String> {
-  let normalized = value.trim().to_lowercase();
-  if ALLOWED_PARAMETER_TARGET_TYPES.contains(&normalized.as_str()) {
-    Ok(normalized)
-  } else {
-    Err(format!("Unsupported parameter mapping target type: {value}"))
-  }
-}
-
-fn validate_decision_policy(value: Option<String>) -> Result<String, String> {
-  let normalized = value.unwrap_or_else(|| "first".to_string()).trim().to_lowercase();
-  if normalized == "first" || normalized == "last" {
-    Ok(normalized)
-  } else {
-    Err(format!("Unsupported scenario decision policy: {normalized}"))
-  }
-}
-
-fn validate_test_assertions(assertions: &[TestScenarioAssertion]) -> Result<(), String> {
-  for assertion in assertions {
-    if assertion.id.trim().is_empty() {
-      return Err("Assertion id is required".to_string());
-    }
-    if !ALLOWED_TEST_ASSERTIONS.contains(&assertion.assertion_type.as_str()) {
-      return Err(format!("Unsupported assertion type: {}", assertion.assertion_type));
-    }
-    match assertion.assertion_type.as_str() {
-      "visited_container" | "visited_connection" | "terminal_container" => {
-        if assertion.target_id.as_deref().unwrap_or_default().trim().is_empty() {
-          return Err(format!("Assertion {} requires targetId", assertion.assertion_type));
-        }
-      }
-      "context_equals" => {
-        if assertion.context_key.as_deref().unwrap_or_default().trim().is_empty() {
-          return Err("context_equals assertion requires contextKey".to_string());
-        }
-        if !assertion.expected_value_present {
-          return Err("context_equals assertion requires expectedValue (use null explicitly when null is expected)".to_string());
-        }
-      }
-      "validation_error" => {
-        if let Some(severity) = assertion.validation_severity.as_deref() {
-          if severity != "error" {
-            return Err("validation_error assertions cannot specify a non-error validationSeverity".to_string());
-          }
-        }
-      }
-      "validation_warning" => {
-        if let Some(severity) = assertion.validation_severity.as_deref() {
-          if severity != "warning" {
-            return Err("validation_warning assertions cannot specify a non-warning validationSeverity".to_string());
-          }
-        }
-      }
-      "validation_finding" => {
-        if let Some(severity) = assertion.validation_severity.as_deref() {
-          if severity != "error" && severity != "warning" && severity != "info" {
-            return Err("validation_finding validationSeverity must be error, warning, or info".to_string());
-          }
-        }
-      }
-      _ => {}
-    }
-  }
-  Ok(())
-}
-
-fn validate_variable_name(value: &str) -> Result<String, String> {
-  let trimmed = value.trim().to_lowercase();
-  if trimmed.is_empty() {
-    return Err("Variable name is required".to_string());
-  }
-  if !trimmed
-    .chars()
-    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-  {
-    return Err("Variable name must be alphanumeric (underscore/hyphen allowed)".to_string());
-  }
-  Ok(trimmed)
-}
-
-fn validate_variable_default_value(variable_type: &str, default_value: &str) -> Result<(), String> {
-  match variable_type {
-    "number" => {
-      if !default_value.trim().is_empty() && default_value.trim().parse::<f64>().is_err() {
-        return Err("Number variables require a numeric default value".to_string());
-      }
-    }
-    "boolean" => {
-      let lowered = default_value.trim().to_lowercase();
-      if !default_value.trim().is_empty()
-        && lowered != "true"
-        && lowered != "false"
-        && lowered != "1"
-        && lowered != "0"
-      {
-        return Err("Boolean variables require true/false default value".to_string());
-      }
-    }
-    _ => {}
-  }
-  Ok(())
-}
-
-fn normalize_interface_tokens(values: &[String]) -> Vec<String> {
-  let mut seen: HashSet<String> = HashSet::new();
-  let mut normalized: Vec<String> = Vec::new();
-  for value in values {
-    let token = value.trim();
-    if token.is_empty() {
-      continue;
-    }
-    let lowered = token.to_lowercase();
-    if seen.insert(lowered.clone()) {
-      normalized.push(lowered);
-    }
-  }
-  normalized
-}
-
 fn open_database(app: &tauri::App) -> Result<Connection, String> {
   let app_data_dir = app
     .path()
@@ -852,6 +451,11 @@ fn open_database(app: &tauri::App) -> Result<Connection, String> {
   fs::create_dir_all(&app_data_dir).map_err(|e| format!("Failed to create app data directory: {e}"))?;
   let db_path = app_data_dir.join("flowchartmaker.db");
   let conn = Connection::open(db_path).map_err(|e| format!("Failed to open sqlite database: {e}"))?;
+  init_schema(&conn)?;
+  Ok(conn)
+}
+
+fn init_schema(conn: &Connection) -> Result<(), String> {
   conn
     .execute("PRAGMA foreign_keys = ON", [])
     .map_err(|e| format!("Failed to enable foreign keys: {e}"))?;
@@ -935,6 +539,13 @@ fn open_database(app: &tauri::App) -> Result<Connection, String> {
         FOREIGN KEY(parent_comment_id) REFERENCES comments(id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS workflow_files (
+        workflow_id TEXT PRIMARY KEY,
+        path TEXT NOT NULL,
+        synced TEXT NOT NULL,
+        FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+      );
+
       CREATE TABLE IF NOT EXISTS import_sources (
         id TEXT PRIMARY KEY,
         source_project_id TEXT NOT NULL,
@@ -957,82 +568,10 @@ fn open_database(app: &tauri::App) -> Result<Connection, String> {
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS workflow_contracts (
-        workflow_id TEXT PRIMARY KEY,
-        inputs TEXT NOT NULL DEFAULT '[]',
-        outputs TEXT NOT NULL DEFAULT '[]',
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS subflow_calls (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL,
-        source_container_id TEXT NOT NULL,
-        target_workflow_id TEXT NOT NULL,
-        provided_inputs TEXT NOT NULL DEFAULT '[]',
-        expected_outputs TEXT NOT NULL DEFAULT '[]',
-        label TEXT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
-        FOREIGN KEY(source_container_id) REFERENCES containers(id) ON DELETE CASCADE,
-        FOREIGN KEY(target_workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
-        UNIQUE(workflow_id, source_container_id)
-      );
-
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_subflow_calls_workflow_source
-        ON subflow_calls(workflow_id, source_container_id);
-
-      CREATE TABLE IF NOT EXISTS workflow_variables (
-        id TEXT PRIMARY KEY,
-        project_id TEXT NULL,
-        workflow_id TEXT NULL,
-        container_id TEXT NULL,
-        subflow_call_id TEXT NULL,
-        scope TEXT NOT NULL,
-        name TEXT NOT NULL,
-        variable_type TEXT NOT NULL,
-        default_value TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
-        FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE,
-        FOREIGN KEY(container_id) REFERENCES containers(id) ON DELETE CASCADE,
-        FOREIGN KEY(subflow_call_id) REFERENCES subflow_calls(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS parameter_mappings (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL,
-        target_type TEXT NOT NULL,
-        target_id TEXT NOT NULL,
-        map_key TEXT NOT NULL,
-        map_value TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE(workflow_id, target_type, target_id, map_key),
-        FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS workflow_test_scenarios (
-        id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL,
-        input_payload TEXT NOT NULL DEFAULT '{}',
-        decision_policy TEXT NOT NULL DEFAULT 'first',
-        max_steps INTEGER NOT NULL DEFAULT 200,
-        assertions TEXT NOT NULL DEFAULT '[]',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY(workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
-      );
       "#,
     )
     .map_err(|e| format!("Failed to run schema migrations: {e}"))?;
-  ensure_container_position_columns(&conn)?;
-  Ok(conn)
+  ensure_container_position_columns(conn)
 }
 
 /// Idempotently adds the free-form canvas position columns to `containers`.
@@ -1278,153 +817,22 @@ fn fetch_container_templates(conn: &Connection) -> Result<Vec<ContainerTemplate>
     .map_err(|e| format!("Failed to decode templates: {e}"))
 }
 
-fn fetch_workflow_contracts(conn: &Connection) -> Result<Vec<WorkflowContract>, String> {
+fn fetch_workflow_files(conn: &Connection) -> Result<Vec<WorkflowFile>, String> {
   let mut stmt = conn
-    .prepare(
-      "SELECT workflow_id, inputs, outputs, updated_at
-       FROM workflow_contracts
-       ORDER BY workflow_id",
-    )
-    .map_err(|e| format!("Failed to prepare workflow contracts query: {e}"))?;
+    .prepare("SELECT workflow_id, path, synced FROM workflow_files")
+    .map_err(|e| format!("Failed to prepare map files query: {e}"))?;
   let rows = stmt
     .query_map([], |row| {
-      let inputs_str: String = row.get(1)?;
-      let outputs_str: String = row.get(2)?;
-      let inputs = serde_json::from_str::<Vec<String>>(&inputs_str).unwrap_or_default();
-      let outputs = serde_json::from_str::<Vec<String>>(&outputs_str).unwrap_or_default();
-      Ok(WorkflowContract {
+      Ok(WorkflowFile {
         workflow_id: row.get(0)?,
-        inputs,
-        outputs,
-        updated_at: row.get(3)?,
+        path: row.get(1)?,
+        synced: row.get(2)?,
       })
     })
-    .map_err(|e| format!("Failed to fetch workflow contracts: {e}"))?;
+    .map_err(|e| format!("Failed to fetch map files: {e}"))?;
   rows
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode workflow contracts: {e}"))
-}
-
-fn fetch_subflow_calls(conn: &Connection) -> Result<Vec<SubflowCall>, String> {
-  let mut stmt = conn
-    .prepare(
-      "SELECT id, workflow_id, source_container_id, target_workflow_id, provided_inputs, expected_outputs, label, created_at, updated_at
-       FROM subflow_calls
-       ORDER BY workflow_id, created_at ASC",
-    )
-    .map_err(|e| format!("Failed to prepare subflow calls query: {e}"))?;
-  let rows = stmt
-    .query_map([], |row| {
-      let provided_inputs_str: String = row.get(4)?;
-      let expected_outputs_str: String = row.get(5)?;
-      let provided_inputs = serde_json::from_str::<Vec<String>>(&provided_inputs_str).unwrap_or_default();
-      let expected_outputs = serde_json::from_str::<Vec<String>>(&expected_outputs_str).unwrap_or_default();
-      Ok(SubflowCall {
-        id: row.get(0)?,
-        workflow_id: row.get(1)?,
-        source_container_id: row.get(2)?,
-        target_workflow_id: row.get(3)?,
-        provided_inputs,
-        expected_outputs,
-        label: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
-      })
-    })
-    .map_err(|e| format!("Failed to fetch subflow calls: {e}"))?;
-  rows
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode subflow calls: {e}"))
-}
-
-fn fetch_workflow_variables(conn: &Connection) -> Result<Vec<WorkflowVariable>, String> {
-  let mut stmt = conn
-    .prepare(
-      "SELECT id, project_id, workflow_id, container_id, subflow_call_id, scope, name, variable_type, default_value, created_at, updated_at
-       FROM workflow_variables
-       ORDER BY scope, name",
-    )
-    .map_err(|e| format!("Failed to prepare workflow variables query: {e}"))?;
-  let rows = stmt
-    .query_map([], |row| {
-      Ok(WorkflowVariable {
-        id: row.get(0)?,
-        project_id: row.get(1)?,
-        workflow_id: row.get(2)?,
-        container_id: row.get(3)?,
-        subflow_call_id: row.get(4)?,
-        scope: row.get(5)?,
-        name: row.get(6)?,
-        variable_type: row.get(7)?,
-        default_value: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
-      })
-    })
-    .map_err(|e| format!("Failed to fetch workflow variables: {e}"))?;
-  rows
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode workflow variables: {e}"))
-}
-
-fn fetch_parameter_mappings(conn: &Connection) -> Result<Vec<ParameterMapping>, String> {
-  let mut stmt = conn
-    .prepare(
-      "SELECT id, workflow_id, target_type, target_id, map_key, map_value, created_at, updated_at
-       FROM parameter_mappings
-       ORDER BY workflow_id, target_type, target_id, map_key",
-    )
-    .map_err(|e| format!("Failed to prepare parameter mappings query: {e}"))?;
-  let rows = stmt
-    .query_map([], |row| {
-      Ok(ParameterMapping {
-        id: row.get(0)?,
-        workflow_id: row.get(1)?,
-        target_type: row.get(2)?,
-        target_id: row.get(3)?,
-        map_key: row.get(4)?,
-        map_value: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
-      })
-    })
-    .map_err(|e| format!("Failed to fetch parameter mappings: {e}"))?;
-  rows
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode parameter mappings: {e}"))
-}
-
-fn fetch_test_scenarios(conn: &Connection) -> Result<Vec<WorkflowTestScenario>, String> {
-  let mut stmt = conn
-    .prepare(
-      "SELECT id, workflow_id, name, description, input_payload, decision_policy, max_steps, assertions, created_at, updated_at
-       FROM workflow_test_scenarios
-       ORDER BY workflow_id, updated_at DESC",
-    )
-    .map_err(|e| format!("Failed to prepare test scenarios query: {e}"))?;
-  let rows = stmt
-    .query_map([], |row| {
-      let input_payload_str: String = row.get(4)?;
-      let assertions_str: String = row.get(7)?;
-      let input_payload = serde_json::from_str::<Value>(&input_payload_str).unwrap_or_else(|_| json!({}));
-      let assertions = serde_json::from_str::<Vec<TestScenarioAssertion>>(&assertions_str).unwrap_or_default();
-      Ok(WorkflowTestScenario {
-        id: row.get(0)?,
-        workflow_id: row.get(1)?,
-        name: row.get(2)?,
-        description: row.get(3)?,
-        input_payload,
-        decision_policy: row.get(5)?,
-        max_steps: row.get(6)?,
-        assertions,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
-      })
-    })
-    .map_err(|e| format!("Failed to fetch test scenarios: {e}"))?;
-  rows
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode test scenarios: {e}"))
+    .map_err(|e| format!("Failed to decode map files: {e}"))
 }
 
 fn fetch_snapshot(conn: &Connection) -> Result<AppStateSnapshot, String> {
@@ -1437,11 +845,7 @@ fn fetch_snapshot(conn: &Connection) -> Result<AppStateSnapshot, String> {
     comments: fetch_comments(conn)?,
     import_sources: fetch_import_sources(conn)?,
     container_templates: fetch_container_templates(conn)?,
-    workflow_contracts: fetch_workflow_contracts(conn)?,
-    subflow_calls: fetch_subflow_calls(conn)?,
-    workflow_variables: fetch_workflow_variables(conn)?,
-    parameter_mappings: fetch_parameter_mappings(conn)?,
-    test_scenarios: fetch_test_scenarios(conn)?,
+    workflow_files: fetch_workflow_files(conn)?,
   })
 }
 
@@ -1801,12 +1205,18 @@ fn create_workflow(
 fn update_workflow(state: State<AppDb>, id: String, name: String, description: Option<String>) -> Result<Workflow, String> {
   let now = now_epoch_string();
   let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
+  let (project_id, old_name): (String, String) = conn
+    .query_row("SELECT project_id, name FROM workflows WHERE id = ?1", [&id], |row| {
+      Ok((row.get(0)?, row.get(1)?))
+    })
+    .map_err(|e| format!("Workflow not found: {e}"))?;
   conn
     .execute(
       "UPDATE workflows SET name = ?2, description = ?3, updated_at = ?4 WHERE id = ?1",
       params![&id, name.trim(), description.unwrap_or_default(), now],
     )
     .map_err(|e| format!("Failed to update workflow: {e}"))?;
+  rename_map_links(&conn, &project_id, &old_name, name.trim())?;
   conn
     .query_row(
       "SELECT id, project_id, name, description, created_at, updated_at FROM workflows WHERE id = ?1",
@@ -1990,12 +1400,6 @@ fn delete_container(state: State<AppDb>, id: String) -> Result<(), String> {
       [&id],
     )
     .map_err(|e| format!("Failed to delete container comments: {e}"))?;
-  conn
-    .execute(
-      "DELETE FROM parameter_mappings WHERE target_type = 'container' AND target_id = ?1",
-      [&id],
-    )
-    .map_err(|e| format!("Failed to delete container parameter mappings: {e}"))?;
   conn
     .execute("DELETE FROM containers WHERE id = ?1", [&id])
     .map_err(|e| format!("Failed to delete container: {e}"))?;
@@ -2456,635 +1860,6 @@ fn delete_comment(state: State<AppDb>, id: String) -> Result<(), String> {
   Ok(())
 }
 
-#[tauri::command]
-fn upsert_workflow_contract(state: State<AppDb>, input: WorkflowContractInput) -> Result<WorkflowContract, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  if !workflow_exists(&conn, &input.workflow_id)? {
-    return Err("Workflow does not exist".to_string());
-  }
-  let normalized_inputs = normalize_interface_tokens(&input.inputs);
-  let normalized_outputs = normalize_interface_tokens(&input.outputs);
-  let now = now_epoch_string();
-  conn
-    .execute(
-      "INSERT INTO workflow_contracts (workflow_id, inputs, outputs, updated_at)
-       VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(workflow_id) DO UPDATE SET
-         inputs = excluded.inputs,
-         outputs = excluded.outputs,
-         updated_at = excluded.updated_at",
-      params![
-        &input.workflow_id,
-        serde_json::to_string(&normalized_inputs).unwrap_or_else(|_| "[]".to_string()),
-        serde_json::to_string(&normalized_outputs).unwrap_or_else(|_| "[]".to_string()),
-        &now
-      ],
-    )
-    .map_err(|e| format!("Failed to save workflow contract: {e}"))?;
-  Ok(WorkflowContract {
-    workflow_id: input.workflow_id,
-    inputs: normalized_inputs,
-    outputs: normalized_outputs,
-    updated_at: now,
-  })
-}
-
-#[tauri::command]
-fn delete_workflow_contract(state: State<AppDb>, workflow_id: String) -> Result<(), String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  conn
-    .execute("DELETE FROM workflow_contracts WHERE workflow_id = ?1", [&workflow_id])
-    .map_err(|e| format!("Failed to delete workflow contract: {e}"))?;
-  Ok(())
-}
-
-#[tauri::command]
-fn create_subflow_call(state: State<AppDb>, input: SubflowCallInput) -> Result<SubflowCall, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  if !workflow_exists(&conn, &input.workflow_id)? {
-    return Err("Workflow does not exist".to_string());
-  }
-  if input.workflow_id == input.target_workflow_id {
-    return Err("Subflow cannot target the same workflow".to_string());
-  }
-  if !workflow_exists(&conn, &input.target_workflow_id)? {
-    return Err("Target workflow does not exist".to_string());
-  }
-  let duplicate_source: bool = conn
-    .query_row(
-      "SELECT 1 FROM subflow_calls WHERE workflow_id = ?1 AND source_container_id = ?2 LIMIT 1",
-      params![&input.workflow_id, &input.source_container_id],
-      |_| Ok(()),
-    )
-    .optional()
-    .map_err(|e| format!("Failed to check existing subflow call: {e}"))?
-    .is_some();
-  if duplicate_source {
-    return Err("This container already has a subflow call".to_string());
-  }
-  let source_workflow: Option<String> = conn
-    .query_row(
-      "SELECT workflow_id FROM containers WHERE id = ?1",
-      [&input.source_container_id],
-      |row| row.get(0),
-    )
-    .optional()
-    .map_err(|e| format!("Failed to resolve subflow source container: {e}"))?;
-  if source_workflow.as_deref() != Some(input.workflow_id.as_str()) {
-    return Err("Subflow source container must belong to selected workflow".to_string());
-  }
-  let now = now_epoch_string();
-  let created = SubflowCall {
-    id: Uuid::new_v4().to_string(),
-    workflow_id: input.workflow_id,
-    source_container_id: input.source_container_id,
-    target_workflow_id: input.target_workflow_id,
-    provided_inputs: normalize_interface_tokens(&input.provided_inputs),
-    expected_outputs: normalize_interface_tokens(&input.expected_outputs),
-    label: input.label.filter(|s| !s.trim().is_empty()),
-    created_at: now.clone(),
-    updated_at: now,
-  };
-  conn
-    .execute(
-      "INSERT INTO subflow_calls (id, workflow_id, source_container_id, target_workflow_id, provided_inputs, expected_outputs, label, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-      params![
-        &created.id,
-        &created.workflow_id,
-        &created.source_container_id,
-        &created.target_workflow_id,
-        serde_json::to_string(&created.provided_inputs).unwrap_or_else(|_| "[]".to_string()),
-        serde_json::to_string(&created.expected_outputs).unwrap_or_else(|_| "[]".to_string()),
-        &created.label,
-        &created.created_at,
-        &created.updated_at
-      ],
-    )
-    .map_err(|e| format!("Failed to create subflow call: {e}"))?;
-  Ok(created)
-}
-
-#[tauri::command]
-fn update_subflow_call(state: State<AppDb>, input: SubflowCallUpdateInput) -> Result<SubflowCall, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  let (workflow_id, created_at): (String, String) = conn
-    .query_row("SELECT workflow_id, created_at FROM subflow_calls WHERE id = ?1", [&input.id], |row| {
-      Ok((row.get(0)?, row.get(1)?))
-    })
-    .map_err(|e| format!("Subflow call does not exist: {e}"))?;
-  if workflow_id == input.target_workflow_id {
-    return Err("Subflow cannot target the same workflow".to_string());
-  }
-  if !workflow_exists(&conn, &input.target_workflow_id)? {
-    return Err("Target workflow does not exist".to_string());
-  }
-  let source_workflow: Option<String> = conn
-    .query_row(
-      "SELECT workflow_id FROM containers WHERE id = ?1",
-      [&input.source_container_id],
-      |row| row.get(0),
-    )
-    .optional()
-    .map_err(|e| format!("Failed to resolve subflow source container: {e}"))?;
-  if source_workflow.as_deref() != Some(workflow_id.as_str()) {
-    return Err("Subflow source container must belong to subflow workflow".to_string());
-  }
-  let duplicate_source: bool = conn
-    .query_row(
-      "SELECT 1 FROM subflow_calls WHERE workflow_id = ?1 AND source_container_id = ?2 AND id != ?3 LIMIT 1",
-      params![&workflow_id, &input.source_container_id, &input.id],
-      |_| Ok(()),
-    )
-    .optional()
-    .map_err(|e| format!("Failed to check existing subflow call: {e}"))?
-    .is_some();
-  if duplicate_source {
-    return Err("This container already has a subflow call".to_string());
-  }
-  let now = now_epoch_string();
-  let provided_inputs = normalize_interface_tokens(&input.provided_inputs);
-  let expected_outputs = normalize_interface_tokens(&input.expected_outputs);
-  let label = input.label.filter(|s| !s.trim().is_empty());
-  conn
-    .execute(
-      "UPDATE subflow_calls
-       SET source_container_id = ?2, target_workflow_id = ?3, provided_inputs = ?4, expected_outputs = ?5, label = ?6, updated_at = ?7
-       WHERE id = ?1",
-      params![
-        &input.id,
-        &input.source_container_id,
-        &input.target_workflow_id,
-        serde_json::to_string(&provided_inputs).unwrap_or_else(|_| "[]".to_string()),
-        serde_json::to_string(&expected_outputs).unwrap_or_else(|_| "[]".to_string()),
-        &label,
-        &now
-      ],
-    )
-    .map_err(|e| format!("Failed to update subflow call: {e}"))?;
-  Ok(SubflowCall {
-    id: input.id,
-    workflow_id,
-    source_container_id: input.source_container_id,
-    target_workflow_id: input.target_workflow_id,
-    provided_inputs,
-    expected_outputs,
-    label,
-    created_at,
-    updated_at: now,
-  })
-}
-
-#[tauri::command]
-fn delete_subflow_call(state: State<AppDb>, id: String) -> Result<(), String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  conn
-    .execute(
-      "DELETE FROM parameter_mappings WHERE target_type = 'subflow_call' AND target_id = ?1",
-      [&id],
-    )
-    .map_err(|e| format!("Failed to delete subflow parameter mappings: {e}"))?;
-  conn
-    .execute("DELETE FROM subflow_calls WHERE id = ?1", [&id])
-    .map_err(|e| format!("Failed to delete subflow call: {e}"))?;
-  Ok(())
-}
-
-#[tauri::command]
-fn create_workflow_variable(state: State<AppDb>, input: WorkflowVariableInput) -> Result<WorkflowVariable, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  let scope = validate_variable_scope(&input.scope)?;
-  let variable_type = validate_variable_type(&input.variable_type)?;
-  let name = validate_variable_name(&input.name)?;
-  let default_value = input.default_value.unwrap_or_default();
-  validate_variable_default_value(&variable_type, &default_value)?;
-
-  let (project_id, workflow_id, container_id, subflow_call_id) = match scope.as_str() {
-    "global" => {
-      let pid = input
-        .project_id
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Global variables require projectId".to_string())?;
-      if !project_exists(&conn, &pid)? {
-        return Err("Project does not exist".to_string());
-      }
-      (Some(pid), None, None, None)
-    }
-    "workflow" => {
-      let wid = input
-        .workflow_id
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Workflow variables require workflowId".to_string())?;
-      if !workflow_exists(&conn, &wid)? {
-        return Err("Workflow does not exist".to_string());
-      }
-      (None, Some(wid), None, None)
-    }
-    "step" => {
-      let cid = input
-        .container_id
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Step variables require containerId".to_string())?;
-      let container_workflow: String = conn
-        .query_row("SELECT workflow_id FROM containers WHERE id = ?1", [&cid], |row| row.get(0))
-        .map_err(|e| format!("Step container does not exist: {e}"))?;
-      (None, Some(container_workflow), Some(cid), None)
-    }
-    "subflow-call" => {
-      let sfid = input
-        .subflow_call_id
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| "Subflow-call variables require subflowCallId".to_string())?;
-      let subflow_workflow: String = conn
-        .query_row("SELECT workflow_id FROM subflow_calls WHERE id = ?1", [&sfid], |row| row.get(0))
-        .map_err(|e| format!("Subflow call does not exist: {e}"))?;
-      (None, Some(subflow_workflow), None, Some(sfid))
-    }
-    _ => return Err("Invalid variable scope".to_string()),
-  };
-
-  let duplicate = match scope.as_str() {
-    "global" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'global' AND project_id = ?1 AND name = ?2 LIMIT 1",
-        params![project_id.as_ref(), &name],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    "workflow" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'workflow' AND workflow_id = ?1 AND name = ?2 LIMIT 1",
-        params![workflow_id.as_ref(), &name],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    "step" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'step' AND container_id = ?1 AND name = ?2 LIMIT 1",
-        params![container_id.as_ref(), &name],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    "subflow-call" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'subflow-call' AND subflow_call_id = ?1 AND name = ?2 LIMIT 1",
-        params![subflow_call_id.as_ref(), &name],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    _ => false,
-  };
-  if duplicate {
-    return Err(format!("Variable '{name}' already exists in this scope"));
-  }
-
-  let now = now_epoch_string();
-  let created = WorkflowVariable {
-    id: Uuid::new_v4().to_string(),
-    project_id,
-    workflow_id,
-    container_id,
-    subflow_call_id,
-    scope,
-    name,
-    variable_type,
-    default_value,
-    created_at: now.clone(),
-    updated_at: now,
-  };
-  conn
-    .execute(
-      "INSERT INTO workflow_variables (id, project_id, workflow_id, container_id, subflow_call_id, scope, name, variable_type, default_value, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-      params![
-        &created.id,
-        &created.project_id,
-        &created.workflow_id,
-        &created.container_id,
-        &created.subflow_call_id,
-        &created.scope,
-        &created.name,
-        &created.variable_type,
-        &created.default_value,
-        &created.created_at,
-        &created.updated_at
-      ],
-    )
-    .map_err(|e| format!("Failed to create workflow variable: {e}"))?;
-  Ok(created)
-}
-
-#[tauri::command]
-fn update_workflow_variable(state: State<AppDb>, input: WorkflowVariableUpdateInput) -> Result<WorkflowVariable, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  let existing: WorkflowVariable = conn
-    .query_row(
-      "SELECT id, project_id, workflow_id, container_id, subflow_call_id, scope, name, variable_type, default_value, created_at, updated_at
-       FROM workflow_variables WHERE id = ?1",
-      [&input.id],
-      |row| {
-        Ok(WorkflowVariable {
-          id: row.get(0)?,
-          project_id: row.get(1)?,
-          workflow_id: row.get(2)?,
-          container_id: row.get(3)?,
-          subflow_call_id: row.get(4)?,
-          scope: row.get(5)?,
-          name: row.get(6)?,
-          variable_type: row.get(7)?,
-          default_value: row.get(8)?,
-          created_at: row.get(9)?,
-          updated_at: row.get(10)?,
-        })
-      },
-    )
-    .map_err(|e| format!("Variable does not exist: {e}"))?;
-  let variable_type = validate_variable_type(&input.variable_type)?;
-  let name = validate_variable_name(&input.name)?;
-  let default_value = input.default_value.unwrap_or_default();
-  validate_variable_default_value(&variable_type, &default_value)?;
-
-  let duplicate = match existing.scope.as_str() {
-    "global" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'global' AND project_id = ?1 AND name = ?2 AND id != ?3 LIMIT 1",
-        params![&existing.project_id, &name, &input.id],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    "workflow" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'workflow' AND workflow_id = ?1 AND name = ?2 AND id != ?3 LIMIT 1",
-        params![&existing.workflow_id, &name, &input.id],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    "step" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'step' AND container_id = ?1 AND name = ?2 AND id != ?3 LIMIT 1",
-        params![&existing.container_id, &name, &input.id],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    "subflow-call" => conn
-      .query_row(
-        "SELECT 1 FROM workflow_variables WHERE scope = 'subflow-call' AND subflow_call_id = ?1 AND name = ?2 AND id != ?3 LIMIT 1",
-        params![&existing.subflow_call_id, &name, &input.id],
-        |_| Ok(()),
-      )
-      .optional()
-      .map_err(|e| format!("Failed to check variable duplicate: {e}"))?
-      .is_some(),
-    _ => false,
-  };
-  if duplicate {
-    return Err(format!("Variable '{name}' already exists in this scope"));
-  }
-
-  let now = now_epoch_string();
-  conn
-    .execute(
-      "UPDATE workflow_variables SET name = ?2, variable_type = ?3, default_value = ?4, updated_at = ?5 WHERE id = ?1",
-      params![&input.id, &name, &variable_type, &default_value, &now],
-    )
-    .map_err(|e| format!("Failed to update workflow variable: {e}"))?;
-  Ok(WorkflowVariable {
-    id: input.id,
-    project_id: existing.project_id,
-    workflow_id: existing.workflow_id,
-    container_id: existing.container_id,
-    subflow_call_id: existing.subflow_call_id,
-    scope: existing.scope,
-    name,
-    variable_type,
-    default_value,
-    created_at: existing.created_at,
-    updated_at: now,
-  })
-}
-
-#[tauri::command]
-fn delete_workflow_variable(state: State<AppDb>, id: String) -> Result<(), String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  conn
-    .execute("DELETE FROM workflow_variables WHERE id = ?1", [&id])
-    .map_err(|e| format!("Failed to delete workflow variable: {e}"))?;
-  Ok(())
-}
-
-#[tauri::command]
-fn create_parameter_mapping(state: State<AppDb>, input: ParameterMappingInput) -> Result<ParameterMapping, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  if !workflow_exists(&conn, &input.workflow_id)? {
-    return Err("Workflow does not exist".to_string());
-  }
-  let target_type = validate_parameter_target_type(&input.target_type)?;
-  if input.map_key.trim().is_empty() || input.map_value.trim().is_empty() {
-    return Err("Parameter mapping key and value are required".to_string());
-  }
-  let now = now_epoch_string();
-  let created = ParameterMapping {
-    id: Uuid::new_v4().to_string(),
-    workflow_id: input.workflow_id,
-    target_type,
-    target_id: input.target_id,
-    map_key: input.map_key.trim().to_string(),
-    map_value: input.map_value.trim().to_string(),
-    created_at: now.clone(),
-    updated_at: now,
-  };
-  conn
-    .execute(
-      "INSERT INTO parameter_mappings (id, workflow_id, target_type, target_id, map_key, map_value, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-      params![
-        &created.id,
-        &created.workflow_id,
-        &created.target_type,
-        &created.target_id,
-        &created.map_key,
-        &created.map_value,
-        &created.created_at,
-        &created.updated_at
-      ],
-    )
-    .map_err(|e| format!("Failed to create parameter mapping: {e}"))?;
-  Ok(created)
-}
-
-#[tauri::command]
-fn update_parameter_mapping(state: State<AppDb>, input: ParameterMappingUpdateInput) -> Result<ParameterMapping, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  let (workflow_id, target_type, target_id, created_at): (String, String, String, String) = conn
-    .query_row(
-      "SELECT workflow_id, target_type, target_id, created_at FROM parameter_mappings WHERE id = ?1",
-      [&input.id],
-      |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )
-    .map_err(|e| format!("Parameter mapping does not exist: {e}"))?;
-  if input.map_key.trim().is_empty() || input.map_value.trim().is_empty() {
-    return Err("Parameter mapping key and value are required".to_string());
-  }
-  let now = now_epoch_string();
-  let map_key = input.map_key.trim().to_string();
-  let map_value = input.map_value.trim().to_string();
-  conn
-    .execute(
-      "UPDATE parameter_mappings SET map_key = ?2, map_value = ?3, updated_at = ?4 WHERE id = ?1",
-      params![&input.id, &map_key, &map_value, &now],
-    )
-    .map_err(|e| format!("Failed to update parameter mapping: {e}"))?;
-  Ok(ParameterMapping {
-    id: input.id,
-    workflow_id,
-    target_type,
-    target_id,
-    map_key,
-    map_value,
-    created_at,
-    updated_at: now,
-  })
-}
-
-#[tauri::command]
-fn delete_parameter_mapping(state: State<AppDb>, id: String) -> Result<(), String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  conn
-    .execute("DELETE FROM parameter_mappings WHERE id = ?1", [&id])
-    .map_err(|e| format!("Failed to delete parameter mapping: {e}"))?;
-  Ok(())
-}
-
-#[tauri::command]
-fn create_test_scenario(state: State<AppDb>, input: WorkflowTestScenarioInput) -> Result<WorkflowTestScenario, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  if !workflow_exists(&conn, &input.workflow_id)? {
-    return Err("Workflow does not exist".to_string());
-  }
-  let name = input.name.trim().to_string();
-  if name.is_empty() {
-    return Err("Scenario name is required".to_string());
-  }
-  let decision_policy = validate_decision_policy(input.decision_policy)?;
-  let max_steps = input.max_steps.unwrap_or(200).clamp(1, 5000);
-  let input_payload = input.input_payload.unwrap_or_else(|| json!({}));
-  if !input_payload.is_object() {
-    return Err("Scenario input payload must be a JSON object".to_string());
-  }
-  let assertions = input.assertions.unwrap_or_default();
-  validate_test_assertions(&assertions)?;
-  let now = now_epoch_string();
-  let created = WorkflowTestScenario {
-    id: Uuid::new_v4().to_string(),
-    workflow_id: input.workflow_id,
-    name,
-    description: input.description.unwrap_or_default(),
-    input_payload,
-    decision_policy,
-    max_steps,
-    assertions,
-    created_at: now.clone(),
-    updated_at: now,
-  };
-  conn
-    .execute(
-      "INSERT INTO workflow_test_scenarios (id, workflow_id, name, description, input_payload, decision_policy, max_steps, assertions, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-      params![
-        &created.id,
-        &created.workflow_id,
-        &created.name,
-        &created.description,
-        serde_json::to_string(&created.input_payload).unwrap_or_else(|_| "{}".to_string()),
-        &created.decision_policy,
-        created.max_steps,
-        serde_json::to_string(&created.assertions).unwrap_or_else(|_| "[]".to_string()),
-        &created.created_at,
-        &created.updated_at
-      ],
-    )
-    .map_err(|e| format!("Failed to create test scenario: {e}"))?;
-  Ok(created)
-}
-
-#[tauri::command]
-fn update_test_scenario(state: State<AppDb>, input: WorkflowTestScenarioUpdateInput) -> Result<WorkflowTestScenario, String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  let (workflow_id, created_at): (String, String) = conn
-    .query_row(
-      "SELECT workflow_id, created_at FROM workflow_test_scenarios WHERE id = ?1",
-      [&input.id],
-      |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .map_err(|e| format!("Test scenario does not exist: {e}"))?;
-  let name = input.name.trim().to_string();
-  if name.is_empty() {
-    return Err("Scenario name is required".to_string());
-  }
-  let decision_policy = validate_decision_policy(input.decision_policy)?;
-  let max_steps = input.max_steps.unwrap_or(200).clamp(1, 5000);
-  let input_payload = input.input_payload.unwrap_or_else(|| json!({}));
-  if !input_payload.is_object() {
-    return Err("Scenario input payload must be a JSON object".to_string());
-  }
-  let assertions = input.assertions.unwrap_or_default();
-  validate_test_assertions(&assertions)?;
-  let now = now_epoch_string();
-  let description = input.description.unwrap_or_default();
-  conn
-    .execute(
-      "UPDATE workflow_test_scenarios
-       SET name = ?2, description = ?3, input_payload = ?4, decision_policy = ?5, max_steps = ?6, assertions = ?7, updated_at = ?8
-       WHERE id = ?1",
-      params![
-        &input.id,
-        &name,
-        &description,
-        serde_json::to_string(&input_payload).unwrap_or_else(|_| "{}".to_string()),
-        &decision_policy,
-        max_steps,
-        serde_json::to_string(&assertions).unwrap_or_else(|_| "[]".to_string()),
-        &now
-      ],
-    )
-    .map_err(|e| format!("Failed to update test scenario: {e}"))?;
-  Ok(WorkflowTestScenario {
-    id: input.id,
-    workflow_id,
-    name,
-    description,
-    input_payload,
-    decision_policy,
-    max_steps,
-    assertions,
-    created_at,
-    updated_at: now,
-  })
-}
-
-#[tauri::command]
-fn delete_test_scenario(state: State<AppDb>, id: String) -> Result<(), String> {
-  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  conn
-    .execute("DELETE FROM workflow_test_scenarios WHERE id = ?1", [&id])
-    .map_err(|e| format!("Failed to delete test scenario: {e}"))?;
-  Ok(())
-}
-
 fn build_workflow_export(conn: &Connection, workflow_id: &str) -> Result<WorkflowExport, String> {
   let workflow: Workflow = conn
     .query_row(
@@ -3135,6 +1910,7 @@ fn build_workflow_export(conn: &Connection, workflow_id: &str) -> Result<Workflo
   let exported_connections = connections
     .into_iter()
     .map(|connection| ParsedConnection {
+      id: Some(connection.id),
       from: connection.from_container_id,
       to: connection.to_container_id,
       control_flow_type: connection.control_flow_type,
@@ -3151,70 +1927,12 @@ fn build_workflow_export(conn: &Connection, workflow_id: &str) -> Result<Workflo
     })
     .collect::<Vec<_>>();
 
-  let contract = fetch_workflow_contracts(conn)?
-    .into_iter()
-    .find(|contract| contract.workflow_id == workflow.id)
-    .map(|contract| ParsedWorkflowContract {
-      inputs: contract.inputs,
-      outputs: contract.outputs,
-    });
-
-  let exported_subflow_calls = fetch_subflow_calls(conn)?
-    .into_iter()
-    .filter(|call| call.workflow_id == workflow.id)
-    .map(|call| ParsedSubflowCall {
-      id: if call.id.is_empty() { None } else { Some(call.id) },
-      source: call.source_container_id,
-      target_workflow: call.target_workflow_id,
-      provided_inputs: call.provided_inputs,
-      expected_outputs: call.expected_outputs,
-      label: call.label,
-    })
-    .collect::<Vec<_>>();
-
-  let container_ids: HashSet<String> = containers.iter().map(|c| c.id.clone()).collect();
-  let exported_variables = fetch_workflow_variables(conn)?
-    .into_iter()
-    .filter(|variable| {
-      variable.scope == "workflow" && variable.workflow_id.as_deref() == Some(workflow.id.as_str())
-        || variable.scope == "step"
-          && variable
-            .container_id
-            .as_ref()
-            .map(|id| container_ids.contains(id))
-            .unwrap_or(false)
-    })
-    .map(|variable| ParsedVariable {
-      scope: variable.scope,
-      name: variable.name,
-      variable_type: variable.variable_type,
-      default_value: variable.default_value,
-      container: variable.container_id,
-      subflow_call: variable.subflow_call_id,
-    })
-    .collect::<Vec<_>>();
-
-  let exported_parameter_mappings = fetch_parameter_mappings(conn)?
-    .into_iter()
-    .filter(|mapping| mapping.workflow_id == workflow.id)
-    .map(|mapping| ParsedParameterMapping {
-      target_type: mapping.target_type,
-      target_id: mapping.target_id,
-      map_key: mapping.map_key,
-      map_value: mapping.map_value,
-    })
-    .collect::<Vec<_>>();
-
   Ok(WorkflowExport {
     name: workflow.name,
     description: workflow.description,
     containers: exported_containers,
     connections: exported_connections,
     merge_nodes: exported_merge_nodes,
-    contract,
-    subflow_calls: exported_subflow_calls,
-    variables: exported_variables,
-    parameter_mappings: exported_parameter_mappings,
   })
 }
 
@@ -3262,11 +1980,6 @@ fn validate_workflow_export(export: &WorkflowExport) -> Result<(), String> {
       return Err(format!("Merge node target references unknown container: {}", merge_node.target));
     }
   }
-  for subflow_call in &export.subflow_calls {
-    if !seen_ids.contains(&subflow_call.source) {
-      return Err(format!("SubflowCall source references unknown container: {}", subflow_call.source));
-    }
-  }
 
   let parent_map = export
     .containers
@@ -3290,12 +2003,104 @@ fn import_workflow_json(
   state: State<AppDb>,
   project_id: String,
   text: String,
+  replace_workflow_id: Option<String>,
+) -> Result<ImportWorkflowResult, String> {
+  let mut conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
+  import_workflow(&mut conn, &project_id, &text, replace_workflow_id.as_deref())
+}
+
+/// Keeps the id of a step or connection that comes back (after an AI edit or an undo), so the
+/// open form and older undo steps still find it. Anything else gets a new id.
+fn keep_or_create_id(conn: &Connection, table: &str, id: Option<&str>) -> Result<String, String> {
+  if let Some(id) = id.filter(|id| Uuid::parse_str(id).is_ok()) {
+    let used: bool = conn
+      .query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)"), [id], |row| row.get(0))
+      .map_err(|e| format!("Failed to look up an id in {table}: {e}"))?;
+    if !used {
+      return Ok(id.to_string());
+    }
+  }
+  Ok(Uuid::new_v4().to_string())
+}
+
+/// Steps name the map they open, so a new map name has to reach those steps too.
+fn rename_map_links(conn: &Connection, project_id: &str, old_name: &str, new_name: &str) -> Result<(), String> {
+  let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+  if old_name == new_name {
+    return Ok(());
+  }
+  let other_names = {
+    let mut stmt = conn
+      .prepare("SELECT name FROM workflows WHERE project_id = ?1")
+      .map_err(|e| format!("Failed to prepare map names query: {e}"))?;
+    let rows = stmt
+      .query_map([project_id], |row| row.get::<_, String>(0))
+      .map_err(|e| format!("Failed to fetch map names: {e}"))?;
+    rows
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|e| format!("Failed to decode map names: {e}"))?
+  };
+  // Another map still has the old name, so the links may be meant for that one.
+  if other_names.iter().any(|name| same(name, old_name)) {
+    return Ok(());
+  }
+  let steps = {
+    let mut stmt = conn
+      .prepare(
+        "SELECT containers.id, containers.metadata FROM containers
+         JOIN workflows ON workflows.id = containers.workflow_id
+         WHERE workflows.project_id = ?1 AND containers.metadata LIKE '%opensMap%'",
+      )
+      .map_err(|e| format!("Failed to prepare map links query: {e}"))?;
+    let rows = stmt
+      .query_map([project_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+      .map_err(|e| format!("Failed to fetch map links: {e}"))?;
+    rows
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|e| format!("Failed to decode map links: {e}"))?
+  };
+  for (id, metadata) in steps {
+    let Ok(mut metadata) = serde_json::from_str::<Value>(&metadata) else {
+      continue;
+    };
+    if metadata["opensMap"].as_str().is_some_and(|name| same(name, old_name)) {
+      metadata["opensMap"] = json!(new_name);
+      conn
+        .execute("UPDATE containers SET metadata = ?2 WHERE id = ?1", params![id, metadata.to_string()])
+        .map_err(|e| format!("Failed to update a link to the renamed map: {e}"))?;
+    }
+  }
+  Ok(())
+}
+
+/// Removes everything drawn in a workflow but keeps the workflow itself, so links
+/// from other workflows to it stay valid.
+fn clear_workflow_contents(conn: &Connection, workflow_id: &str) -> Result<(), String> {
+  for table in [
+    "comments",
+    "merge_nodes",
+    "connections",
+    "containers",
+  ] {
+    conn
+      .execute(&format!("DELETE FROM {table} WHERE workflow_id = ?1"), [workflow_id])
+      .map_err(|e| format!("Failed to clear {table} before replacing the workflow: {e}"))?;
+  }
+  Ok(())
+}
+
+/// Creates a new workflow from JSON, or replaces the contents of an existing one.
+/// Everything happens in one transaction: a failed import changes nothing.
+fn import_workflow(
+  conn: &mut Connection,
+  project_id: &str,
+  text: &str,
+  replace_workflow_id: Option<&str>,
 ) -> Result<ImportWorkflowResult, String> {
   let parsed: WorkflowExport =
-    serde_json::from_str(&text).map_err(|e| format!("Invalid workflow JSON: {e}"))?;
+    serde_json::from_str(text).map_err(|e| format!("Invalid workflow JSON: {e}"))?;
   validate_workflow_export(&parsed)?;
-  let mut conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
-  if !project_exists(&conn, &project_id)? {
+  if !project_exists(conn, project_id)? {
     return Err("Target project does not exist".to_string());
   }
 
@@ -3303,31 +2108,49 @@ fn import_workflow_json(
     .transaction()
     .map_err(|e| format!("Failed to start import transaction: {e}"))?;
   let now = now_epoch_string();
-  let workflow = Workflow {
+  let mut workflow = Workflow {
     id: Uuid::new_v4().to_string(),
-    project_id: project_id.clone(),
+    project_id: project_id.to_string(),
     name: parsed.name,
     description: parsed.description,
     created_at: now.clone(),
     updated_at: now,
   };
-  tx.execute(
-    "INSERT INTO workflows (id, project_id, name, description, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    params![
-      &workflow.id,
-      &workflow.project_id,
-      &workflow.name,
-      &workflow.description,
-      &workflow.created_at,
-      &workflow.updated_at
-    ],
-  )
-  .map_err(|e| format!("Failed to insert imported workflow: {e}"))?;
+  if let Some(existing_id) = replace_workflow_id {
+    workflow.id = existing_id.to_string();
+    let (old_name, created_at): (String, String) = tx
+      .query_row(
+        "SELECT name, created_at FROM workflows WHERE id = ?1 AND project_id = ?2",
+        params![existing_id, project_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .map_err(|e| format!("The workflow to replace was not found in this project: {e}"))?;
+    workflow.created_at = created_at;
+    clear_workflow_contents(&tx, existing_id)?;
+    tx.execute(
+      "UPDATE workflows SET name = ?2, description = ?3, updated_at = ?4 WHERE id = ?1",
+      params![&workflow.id, &workflow.name, &workflow.description, &workflow.updated_at],
+    )
+    .map_err(|e| format!("Failed to update replaced workflow: {e}"))?;
+    rename_map_links(&tx, project_id, &old_name, &workflow.name)?;
+  } else {
+    tx.execute(
+      "INSERT INTO workflows (id, project_id, name, description, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      params![
+        &workflow.id,
+        &workflow.project_id,
+        &workflow.name,
+        &workflow.description,
+        &workflow.created_at,
+        &workflow.updated_at
+      ],
+    )
+    .map_err(|e| format!("Failed to insert imported workflow: {e}"))?;
+  }
 
   let mut imported_id_map: HashMap<String, String> = HashMap::new();
-  let mut imported_subflow_id_map: HashMap<String, String> = HashMap::new();
   for (index, container) in parsed.containers.iter().enumerate() {
-    imported_id_map.insert(container.id.clone(), Uuid::new_v4().to_string());
+    imported_id_map.insert(container.id.clone(), keep_or_create_id(&tx, "containers", Some(&container.id))?);
     let position_index = container.position_index.unwrap_or(index as i64);
     tx.execute(
       "INSERT INTO containers (id, workflow_id, parent_container_id, title, description, container_type, color, position_index, metadata, pos_x, pos_y, created_at, updated_at)
@@ -3368,7 +2191,7 @@ fn import_workflow_json(
       "INSERT INTO connections (id, workflow_id, from_container_id, to_container_id, control_flow_type, label)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
       params![
-        Uuid::new_v4().to_string(),
+        keep_or_create_id(&tx, "connections", connection.id.as_deref())?,
         &workflow.id,
         imported_id_map.get(&connection.from),
         imported_id_map.get(&connection.to),
@@ -3395,136 +2218,6 @@ fn import_workflow_json(
     .map_err(|e| format!("Failed to insert imported merge node: {e}"))?;
   }
 
-  if let Some(contract) = &parsed.contract {
-    if !contract.inputs.is_empty() || !contract.outputs.is_empty() {
-      tx.execute(
-        "INSERT INTO workflow_contracts (workflow_id, inputs, outputs, updated_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-          &workflow.id,
-          serde_json::to_string(&contract.inputs).unwrap_or_else(|_| "[]".to_string()),
-          serde_json::to_string(&contract.outputs).unwrap_or_else(|_| "[]".to_string()),
-          &workflow.updated_at
-        ],
-      )
-      .map_err(|e| format!("Failed to insert imported workflow contract: {e}"))?;
-    }
-  }
-
-  for subflow_call in &parsed.subflow_calls {
-    if subflow_call.target_workflow == workflow.id {
-      return Err("Subflow cannot target the same workflow being imported".to_string());
-    }
-    if !workflow_exists(&tx, &subflow_call.target_workflow)? {
-      return Err(format!(
-        "Subflow target workflow does not exist: {}",
-        subflow_call.target_workflow
-      ));
-    }
-    let mapped_source = imported_id_map
-      .get(&subflow_call.source)
-      .ok_or_else(|| format!("Subflow source container was not imported: {}", subflow_call.source))?;
-    let new_subflow_id = Uuid::new_v4().to_string();
-    if let Some(export_id) = &subflow_call.id {
-      imported_subflow_id_map.insert(export_id.clone(), new_subflow_id.clone());
-    }
-    tx.execute(
-      "INSERT INTO subflow_calls (id, workflow_id, source_container_id, target_workflow_id, provided_inputs, expected_outputs, label, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-      params![
-        &new_subflow_id,
-        &workflow.id,
-        mapped_source,
-        &subflow_call.target_workflow,
-        serde_json::to_string(&subflow_call.provided_inputs).unwrap_or_else(|_| "[]".to_string()),
-        serde_json::to_string(&subflow_call.expected_outputs).unwrap_or_else(|_| "[]".to_string()),
-        &subflow_call.label,
-        &workflow.created_at,
-        &workflow.updated_at
-      ],
-    )
-    .map_err(|e| format!("Failed to insert imported subflow call: {e}"))?;
-  }
-
-  for variable in &parsed.variables {
-    let scope = validate_variable_scope(&variable.scope)?;
-    let variable_type = validate_variable_type(&variable.variable_type)?;
-    let name = validate_variable_name(&variable.name)?;
-    validate_variable_default_value(&variable_type, &variable.default_value)?;
-    let variable_scope_fields: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = match scope.as_str() {
-      "workflow" => Some((None, Some(workflow.id.clone()), None, None)),
-      "step" => {
-        let mapped_container = variable
-          .container
-          .as_ref()
-          .and_then(|id| imported_id_map.get(id))
-          .ok_or_else(|| format!("Variable container was not imported: {}", variable.container.as_deref().unwrap_or_default()))?;
-        Some((None, Some(workflow.id.clone()), Some(mapped_container.clone()), None))
-      }
-      "subflow-call" => {
-        let mapped_subflow = variable
-          .subflow_call
-          .as_ref()
-          .and_then(|id| imported_subflow_id_map.get(id))
-          .ok_or_else(|| format!("Variable subflow call was not imported: {}", variable.subflow_call.as_deref().unwrap_or_default()))?;
-        Some((None, Some(workflow.id.clone()), None, Some(mapped_subflow.clone())))
-      }
-      _ => None,
-    };
-    if let Some((project_id, workflow_id_var, container_id, subflow_call_id)) = variable_scope_fields {
-      tx.execute(
-        "INSERT INTO workflow_variables (id, project_id, workflow_id, container_id, subflow_call_id, scope, name, variable_type, default_value, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-          Uuid::new_v4().to_string(),
-          &project_id,
-          &workflow_id_var,
-          &container_id,
-          &subflow_call_id,
-          &scope,
-          &name,
-          &variable_type,
-          &variable.default_value,
-          &workflow.created_at,
-          &workflow.updated_at
-        ],
-      )
-      .map_err(|e| format!("Failed to insert imported variable: {e}"))?;
-    }
-  }
-
-  for mapping in &parsed.parameter_mappings {
-    let target_type = validate_parameter_target_type(&mapping.target_type)?;
-    let mapped_target = if target_type == "container" {
-      imported_id_map
-        .get(&mapping.target_id)
-        .cloned()
-        .ok_or_else(|| format!("Parameter mapping target container was not imported: {}", mapping.target_id))?
-    } else if target_type == "subflow_call" {
-      imported_subflow_id_map
-        .get(&mapping.target_id)
-        .cloned()
-        .ok_or_else(|| format!("Parameter mapping target subflow was not imported: {}", mapping.target_id))?
-    } else {
-      mapping.target_id.clone()
-    };
-    tx.execute(
-      "INSERT INTO parameter_mappings (id, workflow_id, target_type, target_id, map_key, map_value, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-      params![
-        Uuid::new_v4().to_string(),
-        &workflow.id,
-        &target_type,
-        &mapped_target,
-        &mapping.map_key,
-        &mapping.map_value,
-        &workflow.created_at,
-        &workflow.updated_at
-      ],
-    )
-    .map_err(|e| format!("Failed to insert imported parameter mapping: {e}"))?;
-  }
-
   tx.commit()
     .map_err(|e| format!("Failed to commit import: {e}"))?;
 
@@ -3533,6 +2226,105 @@ fn import_workflow_json(
     imported_container_count: parsed.containers.len(),
     imported_connection_count: parsed.connections.len(),
   })
+}
+
+const MAX_MAP_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Maps are read from and written to JSON files only, whatever path the screen asks for.
+fn check_map_path(path: &str) -> Result<&Path, String> {
+  let path = Path::new(path);
+  let is_json = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+  if !path.is_absolute() || !is_json {
+    return Err("Choose a .json file.".to_string());
+  }
+  Ok(path)
+}
+
+fn file_stamp(path: &Path) -> Result<Option<String>, String> {
+  let info = match fs::metadata(path) {
+    Ok(info) => info,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    Err(error) => return Err(format!("Could not open the file: {error}")),
+  };
+  if info.len() > MAX_MAP_FILE_BYTES {
+    return Err("The file is too large to be a map.".to_string());
+  }
+  let modified = info
+    .modified()
+    .ok()
+    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    .map_or(0, |time| time.as_nanos());
+  Ok(Some(format!("{modified}-{}", info.len())))
+}
+
+/// Gives the file's text, or nothing when it is still the version with the known stamp.
+#[tauri::command(async)]
+fn read_map_file(path: String, known_stamp: Option<String>) -> Result<Option<MapFile>, String> {
+  let path = check_map_path(&path)?;
+  let stamp = file_stamp(path)?.ok_or("The file was not found.")?;
+  if known_stamp.as_deref() == Some(stamp.as_str()) {
+    return Ok(None);
+  }
+  let text = fs::read_to_string(path).map_err(|e| format!("Could not read the file: {e}"))?;
+  Ok(Some(MapFile { text, stamp }))
+}
+
+/// Writes the file and gives its new stamp. With a known stamp it refuses to overwrite newer
+/// content: it then gives nothing back, and the caller has to read the file first.
+#[tauri::command(async)]
+fn write_map_file(path: String, text: String, known_stamp: Option<String>) -> Result<Option<String>, String> {
+  let path = check_map_path(&path)?;
+  if known_stamp.is_some() && file_stamp(path)? != known_stamp {
+    return Ok(None);
+  }
+  fs::write(path, text).map_err(|e| format!("Could not write the file: {e}"))?;
+  file_stamp(path)
+}
+
+/// Lets the user choose a map file: an existing one, or a new one when a name is suggested.
+#[tauri::command(async)]
+fn choose_map_file(window: tauri::WebviewWindow, new_file_name: Option<String>) -> Result<Option<String>, String> {
+  let dialog = window.dialog().file().set_parent(&window).add_filter("Map (JSON)", &["json"]);
+  let chosen = match new_file_name {
+    Some(name) => dialog.set_file_name(name).blocking_save_file(),
+    None => dialog.blocking_pick_file(),
+  };
+  chosen
+    .map(|file| {
+      let mut path = file.into_path().map_err(|e| format!("Could not use this file: {e}"))?;
+      if path.extension().is_none() {
+        path.set_extension("json");
+      }
+      Ok(path.to_string_lossy().into_owned())
+    })
+    .transpose()
+}
+
+/// Remembers (or with no path forgets) the file a map is kept in step with.
+#[tauri::command]
+fn set_workflow_file(
+  state: State<AppDb>,
+  workflow_id: String,
+  path: Option<String>,
+  synced: Option<String>,
+) -> Result<(), String> {
+  let conn = state.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
+  save_workflow_file(&conn, &workflow_id, path.as_deref(), &synced.unwrap_or_default())
+}
+
+fn save_workflow_file(conn: &Connection, workflow_id: &str, path: Option<&str>, synced: &str) -> Result<(), String> {
+  let result = match path {
+    Some(path) => {
+      check_map_path(path)?;
+      conn.execute(
+        "INSERT INTO workflow_files (workflow_id, path, synced) VALUES (?1, ?2, ?3)
+         ON CONFLICT(workflow_id) DO UPDATE SET path = excluded.path, synced = excluded.synced",
+        params![workflow_id, path, synced],
+      )
+    }
+    None => conn.execute("DELETE FROM workflow_files WHERE workflow_id = ?1", [workflow_id]),
+  };
+  result.map(|_| ()).map_err(|e| format!("Failed to save the link to the file: {e}"))
 }
 
 #[tauri::command]
@@ -3681,15 +2473,12 @@ fn reuse_workflow(state: State<AppDb>, input: ReuseWorkflowInput) -> Result<Work
     .map_err(|e| format!("Failed to copy container: {e}"))?;
   }
 
-  let mut connection_id_map: HashMap<String, String> = HashMap::new();
-  for (source_connection_id, from_id, to_id, control_flow_type, label) in &source_connections {
-    let new_connection_id = Uuid::new_v4().to_string();
-    connection_id_map.insert(source_connection_id.clone(), new_connection_id.clone());
+  for (_, from_id, to_id, control_flow_type, label) in &source_connections {
     tx.execute(
       "INSERT INTO connections (id, workflow_id, from_container_id, to_container_id, control_flow_type, label)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
       params![
-        &new_connection_id,
+        Uuid::new_v4().to_string(),
         &target_workflow.id,
         id_map.get(from_id),
         id_map.get(to_id),
@@ -3716,227 +2505,6 @@ fn reuse_workflow(state: State<AppDb>, input: ReuseWorkflowInput) -> Result<Work
     .map_err(|e| format!("Failed to copy merge node: {e}"))?;
   }
 
-  let source_contract: Option<(String, String)> = tx
-    .query_row(
-      "SELECT inputs, outputs FROM workflow_contracts WHERE workflow_id = ?1",
-      [&source_workflow.id],
-      |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .optional()
-    .map_err(|e| format!("Failed to read source workflow contract: {e}"))?;
-  if let Some((inputs, outputs)) = source_contract {
-    tx.execute(
-      "INSERT INTO workflow_contracts (workflow_id, inputs, outputs, updated_at)
-       VALUES (?1, ?2, ?3, ?4)",
-      params![&target_workflow.id, inputs, outputs, now],
-    )
-    .map_err(|e| format!("Failed to copy workflow contract: {e}"))?;
-  }
-
-  let mut source_subflow_stmt = tx
-    .prepare(
-      "SELECT id, source_container_id, target_workflow_id, provided_inputs, expected_outputs, label
-       FROM subflow_calls WHERE workflow_id = ?1",
-    )
-    .map_err(|e| format!("Failed to prepare source subflow calls query: {e}"))?;
-  let source_subflow_calls = source_subflow_stmt
-    .query_map([&source_workflow.id], |row| {
-      Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-        row.get::<_, String>(4)?,
-        row.get::<_, Option<String>>(5)?,
-      ))
-    })
-    .map_err(|e| format!("Failed to fetch source subflow calls: {e}"))?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode source subflow calls: {e}"))?;
-  drop(source_subflow_stmt);
-
-  let mut subflow_id_map: HashMap<String, String> = HashMap::new();
-  for (source_subflow_id, source_container_id, target_workflow_id, provided_inputs, expected_outputs, label) in
-    &source_subflow_calls
-  {
-    let mapped_source = id_map
-      .get(source_container_id)
-      .ok_or_else(|| format!("Missing mapped container for subflow source: {source_container_id}"))?;
-    if target_workflow_id == &target_workflow.id {
-      return Err("Reused workflow cannot include a self-targeting subflow call".to_string());
-    }
-    let new_subflow_id = Uuid::new_v4().to_string();
-    subflow_id_map.insert(source_subflow_id.clone(), new_subflow_id.clone());
-    tx.execute(
-      "INSERT INTO subflow_calls (id, workflow_id, source_container_id, target_workflow_id, provided_inputs, expected_outputs, label, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-      params![
-        &new_subflow_id,
-        &target_workflow.id,
-        mapped_source,
-        target_workflow_id,
-        provided_inputs,
-        expected_outputs,
-        label,
-        now,
-        now
-      ],
-    )
-    .map_err(|e| format!("Failed to copy subflow call: {e}"))?;
-  }
-
-  let mut source_variables_stmt = tx
-    .prepare(
-      "SELECT scope, name, variable_type, default_value, container_id, subflow_call_id
-       FROM workflow_variables WHERE workflow_id = ?1 OR container_id IN (SELECT id FROM containers WHERE workflow_id = ?1)",
-    )
-    .map_err(|e| format!("Failed to prepare source variables query: {e}"))?;
-  let source_variables = source_variables_stmt
-    .query_map(params![&source_workflow.id, &source_workflow.id], |row| {
-      Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-        row.get::<_, Option<String>>(4)?,
-        row.get::<_, Option<String>>(5)?,
-      ))
-    })
-    .map_err(|e| format!("Failed to fetch source variables: {e}"))?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode source variables: {e}"))?;
-  drop(source_variables_stmt);
-
-  for (scope, name, variable_type, default_value, container_id, subflow_call_id) in &source_variables {
-    let mapped_container = container_id.as_ref().and_then(|id| id_map.get(id)).cloned();
-    let mapped_subflow = subflow_call_id.as_ref().and_then(|id| subflow_id_map.get(id)).cloned();
-    tx.execute(
-      "INSERT INTO workflow_variables (id, project_id, workflow_id, container_id, subflow_call_id, scope, name, variable_type, default_value, created_at, updated_at)
-       VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-      params![
-        Uuid::new_v4().to_string(),
-        &target_workflow.id,
-        &mapped_container,
-        &mapped_subflow,
-        scope,
-        name,
-        variable_type,
-        default_value,
-        now,
-        now
-      ],
-    )
-    .map_err(|e| format!("Failed to copy workflow variable: {e}"))?;
-  }
-
-  let mut source_mappings_stmt = tx
-    .prepare(
-      "SELECT target_type, target_id, map_key, map_value
-       FROM parameter_mappings WHERE workflow_id = ?1",
-    )
-    .map_err(|e| format!("Failed to prepare source parameter mappings query: {e}"))?;
-  let source_mappings = source_mappings_stmt
-    .query_map([&source_workflow.id], |row| {
-      Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-      ))
-    })
-    .map_err(|e| format!("Failed to fetch source parameter mappings: {e}"))?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode source parameter mappings: {e}"))?;
-  drop(source_mappings_stmt);
-
-  for (target_type, target_id, map_key, map_value) in &source_mappings {
-    let mapped_target = if target_type == "container" {
-      id_map.get(target_id).cloned()
-    } else if target_type == "subflow_call" {
-      subflow_id_map.get(target_id).cloned()
-    } else {
-      None
-    };
-    if mapped_target.is_none() {
-      continue;
-    }
-    tx.execute(
-      "INSERT INTO parameter_mappings (id, workflow_id, target_type, target_id, map_key, map_value, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-      params![
-        Uuid::new_v4().to_string(),
-        &target_workflow.id,
-        target_type,
-        mapped_target,
-        map_key,
-        map_value,
-        now,
-        now
-      ],
-    )
-    .map_err(|e| format!("Failed to copy parameter mapping: {e}"))?;
-  }
-
-  let mut source_scenarios_stmt = tx
-    .prepare(
-      "SELECT name, description, input_payload, decision_policy, max_steps, assertions
-       FROM workflow_test_scenarios WHERE workflow_id = ?1",
-    )
-    .map_err(|e| format!("Failed to prepare source test scenarios query: {e}"))?;
-  let source_scenarios = source_scenarios_stmt
-    .query_map([&source_workflow.id], |row| {
-      Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-        row.get::<_, i64>(4)?,
-        row.get::<_, String>(5)?,
-      ))
-    })
-    .map_err(|e| format!("Failed to fetch source test scenarios: {e}"))?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| format!("Failed to decode source test scenarios: {e}"))?;
-  drop(source_scenarios_stmt);
-
-  for (name, description, input_payload, decision_policy, max_steps, assertions_json) in &source_scenarios {
-    let mut assertions = serde_json::from_str::<Vec<TestScenarioAssertion>>(assertions_json).unwrap_or_default();
-    for assertion in &mut assertions {
-      if assertion.assertion_type == "visited_container" || assertion.assertion_type == "terminal_container" {
-        assertion.target_id = assertion
-          .target_id
-          .as_ref()
-          .and_then(|target_id| id_map.get(target_id))
-          .cloned();
-      } else if assertion.assertion_type == "visited_connection" {
-        assertion.target_id = assertion
-          .target_id
-          .as_ref()
-          .and_then(|target_id| connection_id_map.get(target_id))
-          .cloned();
-      }
-    }
-    validate_test_assertions(&assertions)
-      .map_err(|e| format!("Failed to remap test scenario assertions for '{name}': {e}"))?;
-    tx.execute(
-      "INSERT INTO workflow_test_scenarios (id, workflow_id, name, description, input_payload, decision_policy, max_steps, assertions, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-      params![
-        Uuid::new_v4().to_string(),
-        &target_workflow.id,
-        name,
-        description,
-        input_payload,
-        decision_policy,
-        max_steps,
-        serde_json::to_string(&assertions).unwrap_or_else(|_| "[]".to_string()),
-        now,
-        now
-      ],
-    )
-    .map_err(|e| format!("Failed to copy test scenario: {e}"))?;
-  }
-
   tx.execute(
     "INSERT INTO import_sources (id, source_project_id, target_project_id, imported_at, notes)
      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -3957,6 +2525,7 @@ fn reuse_workflow(state: State<AppDb>, input: ReuseWorkflowInput) -> Result<Work
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
+    .plugin(tauri_plugin_dialog::init())
     .setup(|app| {
       if cfg!(debug_assertions) {
         app.handle().plugin(
@@ -3998,24 +2567,173 @@ pub fn run() {
       create_comment,
       update_comment,
       delete_comment,
-      upsert_workflow_contract,
-      delete_workflow_contract,
-      create_subflow_call,
-      update_subflow_call,
-      delete_subflow_call,
-      create_workflow_variable,
-      update_workflow_variable,
-      delete_workflow_variable,
-      create_parameter_mapping,
-      update_parameter_mapping,
-      delete_parameter_mapping,
-      create_test_scenario,
-      update_test_scenario,
-      delete_test_scenario,
       export_workflow_json,
       import_workflow_json,
-      reuse_workflow
+      reuse_workflow,
+      read_map_file,
+      write_map_file,
+      choose_map_file,
+      set_workflow_file
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod import_tests {
+  use super::*;
+
+  fn database() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    init_schema(&conn).unwrap();
+    conn
+      .execute_batch(
+        "INSERT INTO projects VALUES ('p1', 'One', '', '0', '0');
+         INSERT INTO projects VALUES ('p2', 'Two', '', '0', '0');",
+      )
+      .unwrap();
+    conn
+  }
+
+  fn map(name: &str, step: &str) -> String {
+    json!({
+      "name": name,
+      "containers": [
+        { "id": "start", "title": "START", "containerType": "step", "color": "green", "x": 1.0, "y": 2.0 },
+        { "id": "a", "title": step, "containerType": "external", "color": "orange",
+          "metadata": { "source": "bill.ts" } }
+      ],
+      "connections": [
+        { "from": "start", "to": "a", "controlFlowType": "THEN" },
+        { "from": "a", "to": "a", "controlFlowType": "LOOP", "label": "retry" }
+      ]
+    })
+    .to_string()
+  }
+
+  fn count(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+  }
+
+  #[test]
+  fn import_without_replace_adds_a_workflow() {
+    let mut conn = database();
+    let first = import_workflow(&mut conn, "p1", &map("A", "Save"), None).unwrap();
+    let second = import_workflow(&mut conn, "p1", &map("A", "Save"), None).unwrap();
+    assert_ne!(first.workflow.id, second.workflow.id);
+    assert_eq!((count(&conn, "workflows"), count(&conn, "containers"), count(&conn, "connections")), (2, 4, 4));
+  }
+
+  #[test]
+  fn replace_swaps_only_the_chosen_workflow_and_can_be_reverted() {
+    let mut conn = database();
+    let other = import_workflow(&mut conn, "p1", &map("Other", "Keep me"), None).unwrap();
+    let target = import_workflow(&mut conn, "p1", &map("Old", "Old step"), None).unwrap();
+    let before = serde_json::to_string(&build_workflow_export(&conn, &target.workflow.id).unwrap()).unwrap();
+
+    let replaced = import_workflow(&mut conn, "p1", &map("New", "New step"), Some(&target.workflow.id)).unwrap();
+    assert_eq!(replaced.workflow.id, target.workflow.id);
+    let after = build_workflow_export(&conn, &target.workflow.id).unwrap();
+    assert_eq!(after.name, "New");
+    assert!(after.containers.iter().any(|c| c.title == "New step" && c.metadata["source"] == "bill.ts"));
+    assert_eq!((after.containers.len(), after.connections.len()), (2, 2));
+    assert!(build_workflow_export(&conn, &other.workflow.id).unwrap().containers.iter().any(|c| c.title == "Keep me"));
+
+    import_workflow(&mut conn, "p1", &before, Some(&target.workflow.id)).unwrap();
+    let reverted = build_workflow_export(&conn, &target.workflow.id).unwrap();
+    assert_eq!(reverted.name, "Old");
+    assert!(reverted.containers.iter().any(|c| c.title == "Old step"));
+    assert_eq!(count(&conn, "workflows"), 2);
+  }
+
+  #[test]
+  fn failed_replace_changes_nothing() {
+    let mut conn = database();
+    let target = import_workflow(&mut conn, "p1", &map("Old", "Old step"), None).unwrap();
+    assert!(import_workflow(&mut conn, "p2", &map("New", "New step"), Some(&target.workflow.id)).is_err());
+    let mut bad: Value = serde_json::from_str(&map("New", "New step")).unwrap();
+    // Passes the first checks but fails half-way through writing: one merge rule per step.
+    bad["mergeNodes"] = json!([{ "target": "a", "mergeLogicType": "AND" }, { "target": "a", "mergeLogicType": "OR" }]);
+    assert!(import_workflow(&mut conn, "p1", &bad.to_string(), Some(&target.workflow.id)).is_err());
+    let kept = build_workflow_export(&conn, &target.workflow.id).unwrap();
+    assert_eq!((kept.name.as_str(), kept.containers.len(), kept.connections.len()), ("Old", 2, 2));
+  }
+
+  #[test]
+  fn replacing_and_undoing_keeps_ids() {
+    let mut conn = database();
+    let target = import_workflow(&mut conn, "p1", &map("Map", "Save"), None).unwrap().workflow.id;
+    let before = build_workflow_export(&conn, &target).unwrap();
+    let ids = |export: &WorkflowExport| {
+      let mut ids: Vec<String> = export.containers.iter().map(|c| c.id.clone()).collect();
+      ids.extend(export.connections.iter().filter_map(|c| c.id.clone()));
+      ids.sort();
+      ids
+    };
+    let text = serde_json::to_string(&before).unwrap();
+
+    import_workflow(&mut conn, "p1", &map("Map", "Other"), Some(&target)).unwrap();
+    assert_ne!(ids(&build_workflow_export(&conn, &target).unwrap()), ids(&before));
+    import_workflow(&mut conn, "p1", &text, Some(&target)).unwrap();
+    assert_eq!(ids(&build_workflow_export(&conn, &target).unwrap()), ids(&before));
+
+    // A copy next to the original must not take over its steps.
+    let copy = import_workflow(&mut conn, "p1", &text, None).unwrap().workflow.id;
+    let copied = ids(&build_workflow_export(&conn, &copy).unwrap());
+    assert!(copied.iter().all(|id| !ids(&before).contains(id)));
+    assert_eq!(ids(&build_workflow_export(&conn, &target).unwrap()), ids(&before));
+  }
+
+  #[test]
+  fn renaming_a_map_updates_the_steps_that_open_it() {
+    let mut conn = database();
+    let mut caller: Value = serde_json::from_str(&map("Save bill", "Save")).unwrap();
+    caller["containers"][1]["metadata"]["opensMap"] = json!("store bill");
+    caller["containers"][1]["containerType"] = json!("ai");
+    let caller = import_workflow(&mut conn, "p1", &caller.to_string(), None).unwrap().workflow.id;
+    let opened = import_workflow(&mut conn, "p1", &map("Store bill", "Insert"), None).unwrap().workflow.id;
+    let link = |conn: &Connection| {
+      let export = build_workflow_export(conn, &caller).unwrap();
+      let step = export.containers.into_iter().find(|c| c.title == "Save").unwrap();
+      (step.metadata["opensMap"].as_str().unwrap().to_string(), step.metadata["source"].clone())
+    };
+    import_workflow(&mut conn, "p1", &map("Write bill", "Insert"), Some(&opened)).unwrap();
+    assert_eq!(link(&conn), ("Write bill".to_string(), json!("bill.ts")));
+    rename_map_links(&conn, "p2", "Write bill", "Wrong project").unwrap();
+    rename_map_links(&conn, "p1", "Write bill", "Still in use").unwrap();
+    assert_eq!(link(&conn).0, "Write bill");
+  }
+
+  #[test]
+  fn map_files_are_not_overwritten_when_they_changed() {
+    let folder = std::env::temp_dir().join(format!("flowchartmaker-test-{}", Uuid::new_v4()));
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("map.flow.json").to_string_lossy().into_owned();
+    assert!(read_map_file(path.clone(), None).unwrap_err().contains("not found"));
+    assert!(write_map_file(folder.join("map.txt").to_string_lossy().into_owned(), "x".into(), None).is_err());
+
+    let first = write_map_file(path.clone(), "one".into(), None).unwrap().unwrap();
+    assert!(read_map_file(path.clone(), Some(first.clone())).unwrap().is_none());
+    fs::write(&path, "changed by the AI").unwrap();
+    assert!(write_map_file(path.clone(), "two".into(), Some(first.clone())).unwrap().is_none());
+    let file = read_map_file(path.clone(), Some(first)).unwrap().unwrap();
+    assert_eq!(file.text, "changed by the AI");
+    assert!(write_map_file(path.clone(), "two".into(), Some(file.stamp)).unwrap().is_some());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+    fs::remove_dir_all(&folder).unwrap();
+  }
+
+  #[test]
+  fn a_file_link_goes_away_with_its_map() {
+    let mut conn = database();
+    let id = import_workflow(&mut conn, "p1", &map("Map", "Save"), None).unwrap().workflow.id;
+    let path = std::env::temp_dir().join("a.json").to_string_lossy().into_owned();
+    save_workflow_file(&conn, &id, Some(&path), "old").unwrap();
+    save_workflow_file(&conn, &id, Some(&path), "new").unwrap();
+    import_workflow(&mut conn, "p1", &map("Map", "Other"), Some(&id)).unwrap();
+    let files = fetch_workflow_files(&conn).unwrap();
+    assert_eq!((files.len(), files[0].synced.as_str()), (1, "new"));
+    conn.execute("DELETE FROM workflows WHERE id = ?1", [&id]).unwrap();
+    assert!(fetch_workflow_files(&conn).unwrap().is_empty());
+  }
 }

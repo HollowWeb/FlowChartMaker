@@ -9,35 +9,13 @@ export type ContainerType =
   | "combine"
   | "if_else"
   | "multi_split"
-  | "end";
+  | "end"
+  | "ai";
 export type ContainerColor = "blue" | "green" | "yellow" | "purple" | "red" | "orange" | "gray";
 export type ControlFlowType = "THEN" | "AND" | "OR" | "XOR" | "LOOP" | "ERROR";
 export type MergeLogicType = "AND" | "OR" | "XOR";
-export type ValidationSeverity = "info" | "warning" | "error";
-export type ValidationTargetType =
-  | "workflow"
-  | "container"
-  | "connection"
-  | "mergeNode"
-  | "subflowCall"
-  | "variable"
-  | "parameterMapping";
 export type CommentTargetType = "container" | "connection";
 export type CommentStatus = "open" | "resolved";
-export type SimulationDecisionPolicy = "first" | "last";
-export type VariableScope = "global" | "workflow" | "step" | "subflow-call";
-export type VariableType = "string" | "number" | "boolean";
-export type ParameterMappingTargetType = "container" | "subflow_call";
-export type SimulationEventKind = "step" | "branch" | "merge" | "halt";
-export type TestScenarioAssertionType =
-  | "visited_container"
-  | "visited_connection"
-  | "terminal_container"
-  | "context_equals"
-  | "no_validation_errors"
-  | "validation_error"
-  | "validation_warning"
-  | "validation_finding";
 
 export interface Project {
   id: string;
@@ -53,13 +31,6 @@ export interface Workflow {
   name: string;
   description: string;
   createdAt: string;
-  updatedAt: string;
-}
-
-export interface WorkflowContract {
-  workflowId: string;
-  inputs: string[];
-  outputs: string[];
   updatedAt: string;
 }
 
@@ -112,67 +83,6 @@ export interface FlowComment {
   updatedAt: string;
 }
 
-export interface SubflowCall {
-  id: string;
-  workflowId: string;
-  sourceContainerId: string;
-  targetWorkflowId: string;
-  providedInputs: string[];
-  expectedOutputs: string[];
-  label: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface WorkflowVariable {
-  id: string;
-  projectId: string | null;
-  workflowId: string | null;
-  containerId: string | null;
-  subflowCallId: string | null;
-  scope: VariableScope;
-  name: string;
-  variableType: VariableType;
-  defaultValue: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ParameterMapping {
-  id: string;
-  workflowId: string;
-  targetType: ParameterMappingTargetType;
-  targetId: string;
-  mapKey: string;
-  mapValue: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface TestScenarioAssertion {
-  id: string;
-  assertionType: TestScenarioAssertionType;
-  targetId?: string | null;
-  contextKey?: string | null;
-  expectedValue?: unknown;
-  validationSeverity?: ValidationSeverity | null;
-  validationCode?: string | null;
-  message?: string | null;
-}
-
-export interface WorkflowTestScenario {
-  id: string;
-  workflowId: string;
-  name: string;
-  description: string;
-  inputPayload: Record<string, unknown>;
-  decisionPolicy: SimulationDecisionPolicy;
-  maxSteps: number;
-  assertions: TestScenarioAssertion[];
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface ImportSource {
   id: string;
   sourceProjectId: string;
@@ -193,6 +103,19 @@ export interface ContainerTemplate {
   updatedAt: string;
 }
 
+/** The JSON file a map is linked to, and what both said when they last agreed. */
+export interface WorkflowFile {
+  workflowId: string;
+  path: string;
+  synced: string;
+}
+
+export interface MapFile {
+  text: string;
+  /** Changes whenever the file is written. */
+  stamp: string;
+}
+
 export interface AppStateSnapshot {
   projects: Project[];
   workflows: Workflow[];
@@ -202,11 +125,7 @@ export interface AppStateSnapshot {
   containerTemplates: ContainerTemplate[];
   mergeNodes: MergeNode[];
   comments: FlowComment[];
-  workflowContracts: WorkflowContract[];
-  subflowCalls: SubflowCall[];
-  workflowVariables: WorkflowVariable[];
-  parameterMappings: ParameterMapping[];
-  testScenarios: WorkflowTestScenario[];
+  workflowFiles: WorkflowFile[];
 }
 
 export interface ContainerInput {
@@ -320,100 +239,4 @@ export interface InsertContainerTemplateInput {
   workflowId: string;
   templateId: string;
   parentContainerId?: string | null;
-}
-
-export interface WorkflowValidationFinding {
-  id: string;
-  code: string;
-  severity: ValidationSeverity;
-  message: string;
-  targetType: ValidationTargetType;
-  targetId?: string;
-}
-
-export interface WorkflowContractInput {
-  workflowId: string;
-  inputs: string[];
-  outputs: string[];
-}
-
-export interface SubflowCallInput {
-  workflowId: string;
-  sourceContainerId: string;
-  targetWorkflowId: string;
-  providedInputs: string[];
-  expectedOutputs: string[];
-  label?: string;
-}
-
-export interface SubflowCallUpdateInput {
-  id: string;
-  sourceContainerId: string;
-  targetWorkflowId: string;
-  providedInputs: string[];
-  expectedOutputs: string[];
-  label?: string;
-}
-
-export interface WorkflowVariableInput {
-  projectId?: string | null;
-  workflowId?: string | null;
-  containerId?: string | null;
-  subflowCallId?: string | null;
-  scope: VariableScope;
-  name: string;
-  variableType: VariableType;
-  defaultValue?: string;
-}
-
-export interface WorkflowVariableUpdateInput {
-  id: string;
-  name: string;
-  variableType: VariableType;
-  defaultValue?: string;
-}
-
-export interface ParameterMappingInput {
-  workflowId: string;
-  targetType: ParameterMappingTargetType;
-  targetId: string;
-  mapKey: string;
-  mapValue: string;
-}
-
-export interface ParameterMappingUpdateInput {
-  id: string;
-  mapKey: string;
-  mapValue: string;
-}
-
-export interface WorkflowTestScenarioInput {
-  workflowId: string;
-  name: string;
-  description?: string;
-  inputPayload?: Record<string, unknown>;
-  decisionPolicy?: SimulationDecisionPolicy;
-  maxSteps?: number;
-  assertions?: TestScenarioAssertion[];
-}
-
-export interface WorkflowTestScenarioUpdateInput {
-  id: string;
-  name: string;
-  description?: string;
-  inputPayload?: Record<string, unknown>;
-  decisionPolicy?: SimulationDecisionPolicy;
-  maxSteps?: number;
-  assertions?: TestScenarioAssertion[];
-}
-
-export interface SimulationEvent {
-  id: string;
-  step: number;
-  kind: SimulationEventKind;
-  containerId?: string;
-  connectionId?: string;
-  message: string;
-  reason?: string;
-  timestamp: string;
 }
